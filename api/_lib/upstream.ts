@@ -249,6 +249,16 @@ export function sanitizeAnthropicBody<T extends Record<string, unknown>>(body: T
       delete (out as Record<string, unknown>)[field]
     }
   }
+  // Nested beta field: newer SDKs (Kilo Code 7.8 / @ai-sdk/anthropic) send
+  // thinking.block_binding, which the gateway refuses ("thinking.adaptive.
+  // block_binding: Extra inputs are not permitted"). It only tunes how a
+  // mismatched thinking prefix is handled, so dropping it is safe.
+  const thinking = body.thinking as Record<string, unknown> | undefined
+  if (thinking && typeof thinking === "object" && "block_binding" in thinking) {
+    const { block_binding: _drop, ...rest } = thinking
+    out = out ?? { ...body }
+    ;(out as Record<string, unknown>).thinking = rest
+  }
   return out ?? body
 }
 
