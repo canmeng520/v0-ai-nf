@@ -47,9 +47,12 @@ const TTL_MS = envNum("MEDIA_TTL_MS", 15 * 60_000)
 // Same key in every container (so the same content maps to the same id); random if unset.
 const KEY = process.env.MEDIA_KEY || process.env.PROXY_API_KEY || randomBytes(32).toString("hex")
 
-const DATA_URL = /^data:(image\/(png|jpeg|jpg|webp|gif|heic|heif));base64,/i
-const FILE_PATH = /^\/m\/([0-9a-f]{32})\.(png|jpeg|jpg|webp|gif|heic|heif|txt)$/
-const MIME: Record<string, string> = { jpg: "image/jpeg", txt: "text/plain; charset=utf-8" }
+// Inline data Gemini can also take by URL: images, and (from native inlineData) PDFs and plain text.
+const DATA_URL = /^data:(image\/(png|jpeg|jpg|webp|gif|heic|heif)|application\/(pdf)|text\/(plain));base64,/i
+const FILE_PATH = /^\/m\/([0-9a-f]{32})\.(png|jpeg|jpg|webp|gif|heic|heif|txt|pdf)$/
+const MIME: Record<string, string> = { jpg: "image/jpeg", txt: "text/plain; charset=utf-8", pdf: "application/pdf" }
+/** File extension for a DATA_URL match. */
+const extOf = (m: RegExpExecArray) => (m[2] ? (m[2].toLowerCase() === "jpg" ? "jpeg" : m[2].toLowerCase()) : m[3] ? "pdf" : "txt")
 
 export const mediaOffloadEnabled = () => Boolean(PUBLIC)
 
@@ -197,7 +200,7 @@ async function offloadInto(body: any): Promise<boolean> {
             size: img.length,
             move: async () => {
               const m = DATA_URL.exec(img)!
-              const ext = m[2].toLowerCase() === "jpg" ? "jpeg" : m[2].toLowerCase()
+              const ext = extOf(m)
               const url = await host(Buffer.from(img.slice(m[0].length), "base64"), ext)
               msg.content[j] = { ...part, image_url: { ...part.image_url, url } }
               return img.length - url.length
