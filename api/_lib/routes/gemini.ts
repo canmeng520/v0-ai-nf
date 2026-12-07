@@ -107,12 +107,25 @@ export async function handleGemini(req: Request, res: Response) {
     cancel: () => safeCancel(src),
   })
 
-  res.status(200)
-  res.setHeader("content-type", sse ? "text/event-stream" : "application/json; charset=utf-8")
-  res.setHeader("cache-control", "no-cache")
-  res.flushHeaders?.()
+  // Hold the 200 until the first real chunk (or a short grace, so a slow first
+  // token can't trip a hosting edge's no-response timeout). An upstream that
+  // fails in-band before any content — a 200 stream whose first event is an
+  // error, e.g. an account running out of quota — then gets a real 429/503 the
+  // client's SDK retries, instead of an empty "successful" answer.
+  let opened = false
+  const open = () => {
+    if (opened) return
+    opened = true
+    clearTimeout(grace)
+    res.status(200)
+    res.setHeader("content-type", sse ? "text/event-stream" : "application/json; charset=utf-8")
+    res.setHeader("cache-control", "no-cache")
+    res.flushHeaders?.()
+  }
+  const grace = setTimeout(open, Number(process.env.GEMINI_STREAM_HOLD_MS ?? 8000))
   let sent = 0
   const emit = (obj: unknown) => {
+    open()
     const json = JSON.stringify(obj)
     if (sse) res.write(`data: ${json}\r\n\r\n`)
     else res.write(`${sent === 0 ? "[" : ",\r\n"}${json}`)
@@ -131,7 +144,18 @@ export async function handleGemini(req: Request, res: Response) {
         continue
       }
       if (j?.error) {
-        emit(geminiError(502, String(j.error.message ?? "upstream error")))
+        const msg = String(j.error.message ?? "upstream error")
+        logger.warn({ model, msg, early: !opened }, "gemini stream: upstream error event")
+        if (!opened) {
+          // Nothing sent yet: answer with a status the client retries.
+          clearTimeout(grace)
+          const code = /usage exceeded|throttl|rate.?limit|quota|exhausted|429|credit/i.test(msg) ? 429 : 503
+          if (code === 429) res.setHeader("retry-after", "5")
+          res.status(code).json(geminiError(code, msg))
+          safeCancel(src)
+          return
+        }
+        emit(geminiError(502, msg))
         errored = true
         break
       }
@@ -148,7 +172,11 @@ export async function handleGemini(req: Request, res: Response) {
     logger.warn({ err }, "gemini stream conversion aborted")
     emit(geminiError(504, redactErrorMessage(err)))
   } finally {
-    if (!sse) res.write(sent === 0 ? "[]" : "]")
-    if (!res.writableEnded) res.end()
+    clearTimeout(grace)
+    if (!res.writableEnded) {
+      open()
+      if (!sse) res.write(sent === 0 ? "[]" : "]")
+      res.end()
+    }
   }
 }
