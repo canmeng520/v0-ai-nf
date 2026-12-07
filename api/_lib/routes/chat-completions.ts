@@ -19,7 +19,7 @@ import {
 import { openaiToAnthropicRequest, anthropicResponseToOpenai } from "../convert.js"
 import { pipeAnthropicStreamToOpenai } from "../stream-convert.js"
 import { logger } from "../logger.js"
-import { offloadInlineImages } from "../media-offload.js"
+import { offloadBigParts } from "../media-offload.js"
 import type { OpenAIChatRequest } from "../types.js"
 
 export async function handleChatCompletions(req: Request, res: Response) {
@@ -45,9 +45,9 @@ export async function handleChatCompletions(req: Request, res: Response) {
   // 3. Otherwise → convert OpenAI→Anthropic and use the Anthropic chain.
   if (provider === "openai") {
     if (openaiChain.length === 0) return missingUpstream(res, "openai")
-    // Gemini fetches image URLs itself, and those bytes don't count toward the
+    // Gemini fetches URLs itself (images and text), and those bytes don't count toward the
     // Free-tier ~800 KB body cap (covers /v1beta too: it runs through here).
-    if (/^(google\/)?gemini-/i.test(body.model)) await offloadInlineImages(body)
+    if (/^(google\/)?gemini-/i.test(body.model)) await offloadBigParts(body)
     return forwardOpenAIChat(body, wantStream, res, openaiChain)
   }
 

@@ -22,7 +22,7 @@ function hostOf(url: string): string {
  * undici's Response is the same implementation Node's global fetch uses, so the
  * cast is safe.
  */
-function upstreamFetch(url: string, init: RequestInit): Promise<Response> {
+async function upstreamFetch(url: string, init: RequestInit): Promise<Response> {
   const { dispatcher, label } = pickDispatcher(url)
   if (proxyPoolSize() > 0) logger.debug({ egress: label, host: hostOf(url) }, "upstream egress")
   const extra = poolHeaders(url)
@@ -31,7 +31,25 @@ function upstreamFetch(url: string, init: RequestInit): Promise<Response> {
     for (const [k, v] of Object.entries(extra)) headers.set(k, v)
     init = { ...init, headers }
   }
-  return undiciFetch(url, { ...(init as object), dispatcher } as never) as unknown as Promise<Response>
+  const res = (await undiciFetch(url, { ...(init as object), dispatcher } as never)) as unknown as Response
+  return res.status === 400 ? unmaskGatewayFallback(res, url) : res
+}
+
+/**
+ * When Google errors on a `gemini-*` call (rate limit, overload), the Netlify
+ * gateway retries it as `openai/<model>` and answers 400 "openai/gemini-… is
+ * not a valid model ID". The same request succeeds a moment later, so turn
+ * that 400 back into a 503: every retry and failover path then treats it as
+ * the transient it is instead of forwarding a misleading client error.
+ */
+async function unmaskGatewayFallback(res: Response, url: string): Promise<Response> {
+  const text = await res.text().catch(() => "")
+  const masked = /openai\/gemini-[\w.-]+ is not a valid model ID/i.test(text)
+  if (masked) logger.warn({ host: hostOf(url) }, "gateway gemini fallback 400 — retrying as 503")
+  const headers = new Headers(res.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  return new Response(text, { status: masked ? 503 : 400, statusText: masked ? "Service Unavailable" : res.statusText, headers })
 }
 
 const VERCEL_GATEWAY_BASE = "https://ai-gateway.vercel.sh"
