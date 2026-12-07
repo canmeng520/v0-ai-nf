@@ -241,6 +241,18 @@ export function usageMetadata(u: Json | undefined | null): Json | undefined {
 
 const sigOf = (x: Json | undefined) => x?.extra_content?.google?.thought_signature as string | undefined
 
+/**
+ * Generated media on the upstream's OpenAI surface rides in `message.audio`
+ * (`delta.audio` when streaming) — image models included, with the real type
+ * in `audio.extra_content.google.mime_type` (e.g. image/png). Map it back to
+ * the native `inlineData` part, or the image never reaches a Gemini client.
+ */
+function mediaPart(audio: Json | undefined): Json | undefined {
+  if (typeof audio?.data !== "string" || !audio.data) return undefined
+  const mime = audio.extra_content?.google?.mime_type ?? audio.mime_type ?? (audio.format ? `audio/${audio.format}` : "audio/wav")
+  return { inlineData: { mimeType: String(mime), data: audio.data } }
+}
+
 function parseArgs(s: string | undefined): Json {
   if (!s) return {}
   try {
@@ -346,6 +358,8 @@ export function openAIToGeminiResponse(resp: Json, model: string): Json {
     const reasoning = msg.reasoning_content ?? msg.reasoning
     if (typeof reasoning === "string" && reasoning) parts.push({ text: reasoning, thought: true })
     const text = splitThink(contentParts(msg.content))
+    const media = mediaPart(msg.audio)
+    if (media) text.push(media)
     const msgSig = sigOf(msg)
     if (msgSig) {
       const answer = text.find((p) => !p.thought)
@@ -413,6 +427,8 @@ export class GeminiStreamConverter {
         else text.push(...splitter.push(p.text))
       }
       if (ch.finish_reason) text.push(...splitter.flush())
+      const media = mediaPart(d.audio)
+      if (media) text.push(media)
       const sig = sigOf(d)
       if (sig) {
         const answer = text.find((p) => !p.thought)
