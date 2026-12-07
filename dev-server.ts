@@ -2,10 +2,12 @@ import http from "node:http"
 import { app } from "./api/_lib/app.js"
 import { attachWsBridge } from "./api/_lib/ws-bridge.js"
 import { logger } from "./api/_lib/logger.js"
+import { startMediaOffload } from "./api/_lib/media-offload.js"
 
 const port = Number(process.env.PORT ?? 8787)
 const server = http.createServer(app)
 attachWsBridge(server)
+startMediaOffload()
 // Node closes idle keep-alive sockets after 5s; a client reusing one at that
 // instant gets "connection closed without response" (seen under 100-way load).
 // Keep idle sockets well past typical client pool lifetimes instead.
