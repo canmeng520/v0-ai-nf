@@ -122,6 +122,7 @@ const NETLIFY_DIRECT_GEMINI = [
   "gemini-flash-latest",
   "gemini-flash-lite-latest",
   // Image-capable
+  "gemini-nano-banana-3",
   "gemini-nano-banana-2.1",
   "gemini-3-pro-image",
   "gemini-3.1-flash-image",
