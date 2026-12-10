@@ -466,10 +466,13 @@ export async function fetchUpstreamModels(
   const seen = new Set<string>()
   const models: ModelInfo[] = []
   const probes: ProbeDiag[] = []
-  // Ids that came from a Netlify-gateway source (a site's catalogue, which is
-  // this build's copy of the Gemini set). Live ids from another upstream — a
-  // custom OpenAI-compatible one — are not touched by the Gemini replacement.
+  // Ids a Netlify-gateway source listed (a site's catalogue, this build's copy
+  // of the Gemini set) and ids any other source listed (a custom OpenAI-compatible
+  // upstream, or Gemini's own probe). The Gemini replacement prunes only ids the
+  // gateway is the sole source of. Membership is recorded before de-duplication:
+  // whichever source came first in the loop, a second source still counts.
   const gatewayIds = new Set<string>()
+  const liveElsewhere = new Set<string>()
   for (const { src, ids, diags } of perSource) {
     probes.push(...diags)
     const viaGateway = src.baseUrl.includes("/.netlify/ai")
@@ -478,9 +481,10 @@ export async function fetchUpstreamModels(
       if (src.skipVendors && vendor && src.skipVendors.includes(vendor)) continue
       const stripped = stripProviderPrefix(raw)
       const id = src.keepPrefix ? raw : stripped.id
+      if (viaGateway) gatewayIds.add(id)
+      else liveElsewhere.add(id)
       if (seen.has(id)) continue
       seen.add(id)
-      if (viaGateway) gatewayIds.add(id)
       // For kept-prefix ids (OpenRouter) the vendor segment is the truest provider label.
       // Bare gemini-* ids relayed through an OpenAI-format list are still Google's.
       const provider = src.keepPrefix && vendor ? vendor : (stripped.provider ?? (isGeminiId(id) ? "google" : src.provider))
@@ -529,7 +533,7 @@ export async function fetchUpstreamModels(
   const geminiLive = perSource.some(({ src, ids }) => src.name === "gemini" && ids.length > 0)
   if (isNetlifyGateway && !geminiLive) {
     for (let i = models.length - 1; i >= 0; i--) {
-      if (isGeminiId(models[i].id) && gatewayIds.has(models[i].id)) {
+      if (isGeminiId(models[i].id) && gatewayIds.has(models[i].id) && !liveElsewhere.has(models[i].id)) {
         seen.delete(models[i].id)
         models.splice(i, 1)
       }

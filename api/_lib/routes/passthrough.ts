@@ -148,7 +148,8 @@ export async function handleGeminiNativePassthrough(req: Request, res: Response,
   search.delete("key")
   const q = search.toString()
   const firstByteMs = Math.max(Number(process.env.UPSTREAM_FIRST_BYTE_MS) || 0, Number(process.env.PASSTHROUGH_FIRST_BYTE_MS) || 120_000)
-  return proxyRaw(req, res, cfg, subpath, { ...headers }, "gemini", { search: q ? `?${q}` : "", firstByteMs, retries: 1 })
+  // No replay: generateContent is billable and the upstream may already have made the image.
+  return proxyRaw(req, res, cfg, subpath, { ...headers }, "gemini", { search: q ? `?${q}` : "", firstByteMs, retries: 0 })
 }
 
 /** Forward the request verbatim and stream the response back raw. */

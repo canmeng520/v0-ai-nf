@@ -97,6 +97,11 @@ export function wantsNative(body: Json, model: string): boolean {
 // model) is Google-shaped and passes through as the answer.
 const NO_RELAY = /Not found: POST \/v1\/(jobs\/)?gemini\//
 let noRelayUntil = 0
+// Consecutive no-relay answers. A single old site in a mixed fleet must not turn
+// the native path off for everyone (that is where a rolling deploy passes
+// through), so the cooldown waits until the falls-backs look fleet-wide.
+let noRelayHits = 0
+const NO_RELAY_HITS = 3
 
 /** A Google API error body (`{error: {code, message, status}}`, a stream wraps it in an array). */
 function googleShaped(text: string): boolean {
@@ -182,13 +187,17 @@ export async function openGeminiNative(path: string, body: Json): Promise<Opened
   const res = await fetchUpstream(
     t.url(path),
     { method: "POST", headers: { ...t.headers, "content-type": "application/json" }, body: JSON.stringify(payload) },
-    1,
+    // No replay: a generateContent POST may have generated (and billed) already.
+    0,
     firstByteMs,
   )
-  if (res.status !== 404 || !t.relay) return { res }
-  const text = await res.text()
+  if (res.status !== 404 || !t.relay) {
+    noRelayHits = 0
+    return { res }
+  }
+  const text = (await readNativeBody(res)).text
   if (NO_RELAY.test(text)) {
-    noRelayUntil = Date.now() + (Number(process.env.GEMINI_NATIVE_RECHECK_MS) || 60_000)
+    if (++noRelayHits >= NO_RELAY_HITS) noRelayUntil = Date.now() + (Number(process.env.GEMINI_NATIVE_RECHECK_MS) || 60_000)
     logger.warn({ path }, "gemini native: site build has no relay — using the chat conversion")
     return { res, preread: true, noRelay: true }
   }

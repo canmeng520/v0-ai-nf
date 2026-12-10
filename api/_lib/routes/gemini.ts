@@ -7,7 +7,7 @@ import { WebResShim } from "../web-adapter.js"
 import { redactErrorMessage } from "../redact.js"
 import { logger } from "../logger.js"
 import { redactDeep } from "../redact.js"
-import { wantsNative, openGeminiNative, readNativeBody, nativeModelId } from "../gemini-native.js"
+import { wantsNative, openGeminiNative, readNativeBody, nativeModelId, isGeminiImageModel } from "../gemini-native.js"
 import {
   geminiError,
   toGeminiError,
@@ -84,18 +84,27 @@ export async function handleGemini(req: Request, res: Response) {
   // Decided on the model that would run (MODEL_MAP applied), not the one named.
   const target = nativeModelId(model)
   if (wantsNative(body, target)) {
-    const call = callNative(`/v1beta/models/${encodeURIComponent(target)}:generateContent`, body)
-    if (!stream) {
-      const ans = await call
-      if (ans) return sendNative(res, ans)
+    // A text model can stream natively: relay its chunks as they arrive rather
+    // than buffering the answer. An image only exists once it is done, so image
+    // streams keep the single-chunk (job-backed) path below.
+    if (stream && !isGeminiImageModel(target)) {
+      const call = openGeminiNative(`/v1beta/models/${encodeURIComponent(target)}:streamGenerateContent?alt=sse`, body)
+      const answered = await streamNative(req, res, call, body, model, sse)
+      if (answered) return answered
     } else {
-      // A stream request still waiting after the hold gets its stream opened and
-      // kept alive: a pool job can take minutes, longer than an idle client or
-      // proxy waits. Quicker answers (errors included) keep their real status.
-      let hold: ReturnType<typeof setTimeout> | undefined
-      const quick = await Promise.race([call, new Promise<"pending">((r) => (hold = setTimeout(() => r("pending"), STREAM_HOLD_MS)))]).finally(() => clearTimeout(hold))
-      if (quick === "pending") return streamNativeSlow(req, res, call, body, model, sse)
-      if (quick) return sendNative(res, quick, stream, sse)
+      const call = callNative(`/v1beta/models/${encodeURIComponent(target)}:generateContent`, body)
+      if (!stream) {
+        const ans = await call
+        if (ans) return sendNative(res, ans)
+      } else {
+        // A stream request still waiting after the hold gets its stream opened and
+        // kept alive: a pool job can take minutes, longer than an idle client or
+        // proxy waits. Quicker answers (errors included) keep their real status.
+        let hold: ReturnType<typeof setTimeout> | undefined
+        const quick = await Promise.race([call, new Promise<"pending">((r) => (hold = setTimeout(() => r("pending"), STREAM_HOLD_MS)))]).finally(() => clearTimeout(hold))
+        if (quick === "pending") return streamNativeSlow(req, res, call, body, model, sse)
+        if (quick) return sendNative(res, quick, stream, sse)
+      }
     }
   }
 
@@ -303,6 +312,126 @@ async function streamNativeSlow(req: Request, res: Response, call: Promise<Nativ
     clearInterval(timer)
   }
   if (!res.writableEnded && !res.destroyed) res.end(oneChunk(out, sse))
+}
+
+/**
+ * A text stream straight from the native API, chunk by chunk. `null` = no native
+ * route here (the caller streams through chat instead). Errors that come back
+ * before the hold keep their real status.
+ */
+/** An opened native call (see gemini-native.ts `openGeminiNative`). */
+type NativeOpened = { res: globalThis.Response; preread?: boolean; noRelay?: boolean }
+
+async function streamNative(
+  req: Request,
+  res: Response,
+  call: Promise<NativeOpened | null>,
+  body: Record<string, any>,
+  model: string,
+  sse: boolean,
+): Promise<Response | null> {
+  let hold: ReturnType<typeof setTimeout> | undefined
+  const PENDING = Symbol("pending")
+  const race = await Promise.race([call, new Promise<typeof PENDING>((r) => (hold = setTimeout(() => r(PENDING), STREAM_HOLD_MS)))]).finally(() => clearTimeout(hold))
+
+  // Headers in time: an error keeps its status, a stream relays as is.
+  if (race !== PENDING) {
+    const fast = race as NativeOpened | null
+    if (!fast || fast.noRelay) return null
+    if (fast.res.status >= 400) {
+      sendNative(res, nativeAnswer(await readNativeBody(fast.res)))
+      return res
+    }
+    return relayNative(res, fast.res, model, sse)
+  }
+
+  // Still waiting: open the stream now and keep it alive until the chunks come.
+  const out = openStream(res, sse)
+  let opened: NativeOpened | null
+  try {
+    opened = await call
+  } catch (err) {
+    logger.warn({ err, model }, "gemini native stream failed")
+    out.emit(geminiError(502, redactErrorMessage(err)))
+    return out.close()
+  }
+  if (!opened || opened.noRelay) {
+    out.emit(await chatAsOneChunk(req, body, model))
+    return out.close()
+  }
+  if (opened.res.status >= 400) {
+    out.emit(nativeAnswer(await readNativeBody(opened.res)).body)
+    return out.close()
+  }
+  await relayNative(res, opened.res, model, sse, out)
+  return res
+}
+
+/** Relay a native stream's chunks into the client's stream (opened here, unless given). */
+async function relayNative(res: Response, r: globalThis.Response, model: string, sse: boolean, opened?: OpenedStream): Promise<Response> {
+  const out = opened ?? openStream(res, sse)
+  const ct = r.headers.get("content-type") ?? ""
+  if (!r.body || !ct.includes("text/event-stream")) {
+    // A relay that buffered the answer anyway: one chunk.
+    out.emit(nativeAnswer(await readNativeBody(r)).body)
+    return out.close()
+  }
+  try {
+    for await (const ev of parseSseStream(r.body)) {
+      if (!ev.data || ev.data === "[DONE]") continue
+      let j: any
+      try {
+        j = JSON.parse(ev.data)
+      } catch {
+        continue
+      }
+      if (j?.error) {
+        logger.warn({ model, msg: j.error.message }, "gemini native stream: upstream error event")
+        out.emit(redactDeep(j))
+        break
+      }
+      out.emit(j)
+    }
+  } catch (err) {
+    logger.warn({ err, model }, "gemini native stream failed")
+    out.emit(geminiError(502, redactErrorMessage(err)))
+  }
+  return out.close()
+}
+
+interface OpenedStream {
+  emit: (obj: unknown) => void
+  close: () => Response
+}
+
+/** Open the downstream stream: its headers, a first blank line, then keepalives. */
+function openStream(res: Response, sse: boolean): OpenedStream {
+  res.status(200)
+  res.setHeader("content-type", sse ? "text/event-stream" : "application/json; charset=utf-8")
+  res.setHeader("cache-control", "no-cache")
+  res.setHeader("x-accel-buffering", "no")
+  res.flushHeaders?.()
+  // Blank lines (whitespace in the array form) are what both parsers skip.
+  const beat = () => {
+    if (!res.writableEnded && !res.destroyed) res.write("\n")
+  }
+  beat()
+  const timer = setInterval(beat, NATIVE_KEEPALIVE_MS)
+  let sent = 0
+  return {
+    emit(obj) {
+      if (res.writableEnded || res.destroyed) return
+      const json = JSON.stringify(obj)
+      if (sse) res.write(`data: ${json}\r\n\r\n`)
+      else res.write(`${sent === 0 ? "[" : ",\r\n"}${json}`)
+      sent++
+    },
+    close() {
+      clearInterval(timer)
+      if (!res.writableEnded && !res.destroyed) res.end(sse ? "" : sent === 0 ? "[]" : "]")
+      return res
+    },
+  }
 }
 
 /** The chat conversion, non-streaming, for a stream that is already open (the site had no relay). */

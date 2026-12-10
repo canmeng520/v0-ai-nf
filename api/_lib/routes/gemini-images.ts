@@ -249,7 +249,7 @@ function dims(b64: string): string | undefined {
   return undefined
 }
 
-type One = { data: string; mime: string; usage?: Json } | { error: { status: number; message: string; code?: string } }
+type One = { data: string; mime: string; usage?: Json } | { error: { status: number; message: string; code?: string; retryAfter?: string } }
 
 /** One image through the native API; null = no native route here. */
 async function oneNative(inp: ImagesInput): Promise<One | null> {
@@ -268,7 +268,9 @@ async function oneNative(inp: ImagesInput): Promise<One | null> {
   }
   if (r.status >= 400) {
     const e = Array.isArray(j) ? j[0] : j
-    return { error: { status: r.status, message: redactErrorMessage(new Error(String(e?.error?.message ?? (text || `HTTP ${r.status}`)))) } }
+    // The pool says how long capacity needs; a fixed 5 s would send clients back too early.
+    const retryAfter = r.headers.get("retry-after") ?? undefined
+    return { error: { status: r.status, retryAfter, message: redactErrorMessage(new Error(String(e?.error?.message ?? (text || `HTTP ${r.status}`)))) } }
   }
   if (!j || typeof j !== "object") return UNREADABLE
   return fromNative(j)
@@ -347,7 +349,7 @@ export async function handleGeminiImages(req: Request, res: Response, sub: strin
   if (ok.length < results.length) logger.warn({ model: inp.model, n: inp.n, made: ok.length }, "gemini images: part of the batch failed")
   if (!ok.length) {
     const e = (results[0] as Extract<One, { error: unknown }>).error
-    if (e.status === 429) res.setHeader("retry-after", "5")
+    if (e.status === 429 || e.status === 529) res.setHeader("retry-after", e.retryAfter ?? "5")
     return oaiError(res, e.status, e.message, e.code)
   }
   if (viaChat && Object.keys(inp.imageConfig).length) {

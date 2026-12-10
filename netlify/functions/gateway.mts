@@ -147,7 +147,12 @@ export default async function handler(request: Request): Promise<Response> {
     // Native Gemini (/v1/gemini/v1beta/…) → the platform's own Gemini endpoint,
     // for what the OpenAI surface can't carry (imageConfig, built-in tools).
     if (path.startsWith("/v1/gemini/")) {
-      if (!authed()) return
+      // Gemini clients may pass the key as `?key=` (bearerAuth accepts that on Express).
+      const queryKey = url.searchParams.get("key") ?? undefined
+      if (!isAuthorized((n) => r.header(n) ?? (n === "x-goog-api-key" ? queryKey : undefined))) {
+        w.status(401).json(UNAUTHORIZED_BODY)
+        return
+      }
       await handleGeminiRelay(r, xres, path.slice("/v1/gemini".length))
       return
     }
