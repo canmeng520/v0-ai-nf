@@ -9,6 +9,7 @@ import { handleMessages } from "./routes/messages.js"
 import { handleOpenAIPassthrough, handleAnthropicPassthrough } from "./routes/passthrough.js"
 import { handleGemini, handleGeminiModels } from "./routes/gemini.js"
 import { serveGeminiImages, isGeminiImagesCall } from "./routes/gemini-images.js"
+import { hasGeminiNativeRoute } from "./gemini-native.js"
 import { fitImageEdit } from "./image-shrink.js"
 import { withRequestContext } from "./request-context.js"
 import { handleImageStream, wantsImageStream } from "./routes/image-stream.js"
@@ -93,8 +94,10 @@ export function createApp() {
   app.all("/v1/images/*splat", bearerAuth, (req, res, next) => {
     const run = async () => {
       const gsub = req.path.slice("/v1".length)
-      // Gemini image models answer through generateContent, not an images endpoint.
-      if (isGeminiImagesCall(req, gsub)) return serveGeminiImages(req, res, gsub)
+      // Gemini image models answer through generateContent, not an images endpoint —
+      // but only where such a route exists. A custom upstream that serves the Images
+      // API itself keeps the passthrough it had (GEMINI_NATIVE=off included).
+      if (hasGeminiNativeRoute() && isGeminiImagesCall(req, gsub)) return serveGeminiImages(req, res, gsub)
       if (req.method === "POST" && req.path === "/v1/images/edits") {
         const reject = await fitImageEdit(req)
         if (reject) return res.status(reject.status).json({ error: { message: reject.message, type: "invalid_request_error", code: "request_too_large" } })

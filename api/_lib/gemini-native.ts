@@ -76,6 +76,9 @@ export function geminiNativeTarget(): NativeTarget | null {
   return null
 }
 
+/** Whether a native Gemini route exists here (a direct key, or the site relay). */
+export const hasGeminiNativeRoute = () => geminiNativeTarget() !== null
+
 /**
  * Does this native-format request need the native API (settings the chat
  * conversion would drop)? For image models: image settings (and the `images`
@@ -103,12 +106,11 @@ let noRelayUntil = 0
 let noRelayHits = 0
 const NO_RELAY_HITS = 3
 
-/** A Google API error body (`{error: {code, message, status}}`, a stream wraps it in an array). */
-function googleShaped(text: string): boolean {
+/** A JSON body of any shape (Google's own error, the pool's, …). */
+function isJsonText(text: string): boolean {
   try {
-    const j = JSON.parse(text)
-    const e = (Array.isArray(j) ? j[0] : j)?.error
-    return typeof e?.status === "string" && typeof e?.code === "number"
+    JSON.parse(text)
+    return true
   } catch {
     return false
   }
@@ -202,12 +204,13 @@ export async function openGeminiNative(path: string, body: Json): Promise<Opened
     logger.warn({ path }, "gemini native: site build has no relay — using the chat conversion")
     return { res, preread: true, noRelay: true }
   }
-  // Only Google's own 404 (unknown model: `error.status` NOT_FOUND) is an answer.
-  // Anything else is a route miss on the way — e.g. Netlify's page for a path an
-  // older site doesn't bind at all — so this request goes by chat; no cooldown,
-  // as it may be just the one site.
-  if (!googleShaped(text)) {
-    logger.warn({ path }, "gemini native: 404 not from Google — using the chat conversion")
+  // A non-JSON 404 is the platform's page for a path an older site doesn't bind
+  // at all: a route miss, so this request goes by chat (no cooldown, as it may be
+  // just the one site). A JSON 404 is an answer — Google's own (unknown model), or
+  // the pool's for a job it no longer knows, where the generation may already have
+  // run — so it passes through rather than being replayed.
+  if (!isJsonText(text)) {
+    logger.warn({ path }, "gemini native: 404 not a JSON answer — using the chat conversion")
     return { res, preread: true, noRelay: true }
   }
   return { res: new Response(text, { status: 404, headers: { "content-type": res.headers.get("content-type") ?? "application/json" } }), preread: true }

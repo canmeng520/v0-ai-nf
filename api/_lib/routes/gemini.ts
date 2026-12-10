@@ -281,8 +281,14 @@ function nativeAnswer(r: { status: number; text: string; headers: Headers }): Na
   return { status: 200, body: j }
 }
 
-/** The whole answer of a stream request as its single chunk. */
-const oneChunk = (body: unknown, sse: boolean) => (sse ? `data: ${JSON.stringify(body)}\r\n\r\n` : `[${JSON.stringify(body)}]`)
+/** A buffered answer's chunks: `streamGenerateContent` may hand back a JSON array. */
+const chunksOf = (body: unknown) => (Array.isArray(body) ? body : [body])
+
+/** The whole answer of a stream request as its chunk(s). */
+const oneChunk = (body: unknown, sse: boolean) =>
+  sse
+    ? chunksOf(body).map((j) => `data: ${JSON.stringify(j)}\r\n\r\n`).join("")
+    : `[${chunksOf(body).map((j) => JSON.stringify(j)).join(",")}]`
 
 /**
  * Stream request, native call still running past the hold: send the 200 now and
@@ -393,9 +399,11 @@ async function relayNative(res: Response, r: globalThis.Response, model: string,
   const out = opened ?? openStream(res, sse)
   const ct = r.headers.get("content-type") ?? ""
   if (!r.body || !ct.includes("text/event-stream")) {
-    // A relay that buffered the answer anyway: one chunk.
+    // A relay that buffered the answer anyway: its chunks, one at a time (a
+    // native stream wraps them in an array, which SSE must not relay as one).
     try {
-      out.emit(nativeAnswer(await readNativeBody(r)).body)
+      const ans = nativeAnswer(await readNativeBody(r))
+      for (const j of chunksOf(ans.body)) out.emit(j)
     } catch (err) {
       logger.warn({ err, model }, "gemini native stream failed")
       out.emit(geminiError(502, redactErrorMessage(err)))
@@ -420,10 +428,13 @@ async function relayNative(res: Response, r: globalThis.Response, model: string,
     },
     cancel: () => safeCancel(src),
   })
-  // Whether the upstream said the answer is whole: a finishReason (or a blocked
-  // prompt). A relay cut at its time limit closes without one, and an SDK would
-  // take the partial answer as the finished one unless told otherwise.
-  let done = false
+  // Whether the upstream said the answer is whole: every requested candidate has
+  // a finishReason, or the prompt was blocked. A relay cut at its time limit
+  // closes without that, and an SDK would take the partial answer as the finished
+  // one unless told otherwise.
+  let need = 1
+  let blocked = false
+  const finished = new Set<number>()
   try {
     for await (const ev of parseSseStream(relayed)) {
       if (!ev.data || ev.data === "[DONE]") continue
@@ -436,15 +447,21 @@ async function relayNative(res: Response, r: globalThis.Response, model: string,
       if (j?.error) {
         logger.warn({ model, msg: j.error.message }, "gemini native stream: upstream error event")
         out.emit(redactDeep(j))
-        done = true
+        blocked = true
         break
       }
-      const cand = j?.candidates?.[0]
-      if (cand?.finishReason || j?.promptFeedback?.blockReason) done = true
+      if (j?.promptFeedback?.blockReason) blocked = true
+      if (Array.isArray(j?.candidates)) {
+        for (const cand of j.candidates) {
+          const i = typeof cand?.index === "number" ? cand.index : 0
+          if (i + 1 > need) need = i + 1
+          if (cand?.finishReason) finished.add(i)
+        }
+      }
       out.emit(j)
     }
-    if (!done) {
-      logger.warn({ model }, "gemini native stream ended before completion")
+    if (!blocked && finished.size < need) {
+      logger.warn({ model, finished: finished.size, need }, "gemini native stream ended before completion")
       out.emit(geminiError(504, "The upstream stream ended before the response was complete. Please retry."))
     }
   } catch (err) {

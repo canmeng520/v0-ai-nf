@@ -119,8 +119,8 @@ export async function pollImageJob(path: string, url?: URL): Promise<Response> {
   for (let first = true; ; first = false) {
     const done = await store().getWithMetadata(`${id}/res`, { type: "stream" })
     if (done) {
-      const meta = done.metadata as { status?: number; ct?: string }
-      return new Response(done.data, { status: meta.status ?? 200, headers: { "content-type": meta.ct ?? "application/json" } })
+      const meta = done.metadata as { status?: number; ct?: string; ra?: string }
+      return new Response(done.data, { status: meta.status ?? 200, headers: { "content-type": meta.ct ?? "application/json", ...(meta.ra ? { "retry-after": meta.ra } : {}) } })
     }
     if (first && !(await store().getMetadata(`${id}/req`))) return json(404, { error: { message: "unknown or expired job", type: "not_found" } })
     if (Date.now() >= until) return json(202, { id, status: "pending" })
@@ -309,6 +309,7 @@ export async function runImageJob(id: string): Promise<void> {
   const t0 = Date.now()
   let status = 500
   let outCt = "application/json"
+  let outRa: string | undefined
   let out: ArrayBuffer
   try {
     const req = await toExpressReq(new Request(`https://job.invalid${path}`, { method: "POST", headers: { "content-type": ct }, body: job.data }), path)
@@ -317,6 +318,9 @@ export async function runImageJob(id: string): Promise<void> {
     const r = await res.getResponse()
     status = r.status
     outCt = r.headers.get("content-type") ?? outCt
+    // A capacity answer's backoff must survive the job boundary: the client is
+    // told by the polled response, not by the job's own.
+    outRa = r.headers.get("retry-after") ?? undefined
     out = await r.arrayBuffer()
   } catch (err) {
     logger.error({ err, path }, "job failed")
@@ -324,7 +328,7 @@ export async function runImageJob(id: string): Promise<void> {
     out = toArrayBuffer(Buffer.from(JSON.stringify({ error: { message, type: "upstream_error", code: 502 } })))
     status = 502
   }
-  await store().set(`${id}/res`, out, { metadata: { status, ct: outCt } })
+  await store().set(`${id}/res`, out, { metadata: { status, ct: outCt, ...(outRa ? { ra: outRa } : {}) } })
   logger.info({ path, status, ms: Date.now() - t0, bytes: out.byteLength }, "job done")
 }
 

@@ -350,19 +350,36 @@ export async function handleGeminiImages(req: Request, res: Response, sub: strin
   }
   // The first tells whether there is a native route; the rest run side by side, N_PARALLEL at a time.
   const results: One[] = [await one()]
+  // 429/529 is the pool asking for a pause: don't spend the rest of the batch
+  // (and its budget) against that window. Images already made still go out.
+  const capacity = (r: One) => "error" in r && (r.error.status === 429 || r.error.status === 529)
+  let stop = capacity(results[0])
   let left = inp.n - 1
   await Promise.all(
     Array.from({ length: Math.min(left, N_PARALLEL) }, async () => {
-      while (left > 0) {
+      while (left > 0 && !stop) {
         left--
-        results.push(await one())
+        const r = await one()
+        if (capacity(r)) stop = true
+        results.push(r)
       }
     }),
   )
+  // A format the caller named is a promise this route can't keep by relabelling:
+  // it has no transcoder, so other bytes are a failed image, not a PNG.
+  if (inp.format) {
+    results.forEach((r, i) => {
+      if (!("data" in r)) return
+      const f = r.mime.replace(/^image\//, "").replace("jpg", "jpeg")
+      if (f === inp.format) return
+      logger.warn({ model: inp.model, asked: inp.format, made: f }, "gemini images: upstream ignored output_format")
+      results[i] = { error: { status: 502, message: `the upstream returned ${f} for an output_format of ${inp.format}`, code: "format_mismatch" } }
+    })
+  }
   // A batch where some images failed still answers with the ones made: they
   // are generated (and billed) already. Only an all-failed batch is an error.
   const ok = results.filter((r): r is Extract<One, { data: string }> => "data" in r)
-  if (ok.length < results.length) logger.warn({ model: inp.model, n: inp.n, made: ok.length }, "gemini images: part of the batch failed")
+  if (ok.length < results.length) logger.warn({ model: inp.model, n: inp.n, made: ok.length, stopped: stop }, "gemini images: part of the batch failed")
   if (!ok.length) {
     const e = (results[0] as Extract<One, { error: unknown }>).error
     if (e.status === 429 || e.status === 529) res.setHeader("retry-after", e.retryAfter ?? "5")
@@ -373,8 +390,6 @@ export async function handleGeminiImages(req: Request, res: Response, sub: strin
   }
   const tok = (k: string) => ok.reduce((s, r) => s + (Number(r.usage?.[k]) || 0), 0)
   const mime = ok[0].mime
-  const made = mime.replace(/^image\//, "").replace("jpg", "jpeg")
-  if (inp.format && inp.format !== made) logger.warn({ model: inp.model, asked: inp.format, made }, "gemini images: output_format not the bytes made; answer reports the real one")
   res.json({
     created: Math.floor(Date.now() / 1000),
     data: ok.map((r) => ({ b64_json: r.data })),
