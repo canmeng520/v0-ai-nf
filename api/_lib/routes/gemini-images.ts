@@ -152,6 +152,20 @@ function imagePart(v: unknown): Json {
   return { inlineData: { mimeType, data: s } }
 }
 
+/** `output_format`: what a caller may ask for. Gemini image models make PNG, and
+ * this route can't transcode (the site bundle has no image codec), so a request
+ * for another format is refused up front rather than answered with other bytes
+ * under that name. `auto`/absent: whatever the model returns. */
+function checkFormat(v: unknown): string | undefined {
+  const s = typeof v === "string" ? v.trim().toLowerCase() : ""
+  if (!s || s === "auto") return undefined
+  if (s === "png") return "png"
+  if (s === "jpeg" || s === "jpg" || s === "webp") {
+    throw new BadRequest(`output_format '${s}' is not supported for Gemini image models: they return PNG, and this endpoint does not transcode. Ask for png or omit output_format.`)
+  }
+  throw new BadRequest(`Unsupported output_format '${s}'. Use png, or omit it.`)
+}
+
 interface ImagesInput {
   /** As the client named it (the chat pipeline applies MODEL_MAP itself). */
   requested: string
@@ -161,6 +175,8 @@ interface ImagesInput {
   n: number
   images: Json[]
   imageConfig: Json
+  /** A format the caller asked for and this route agreed to (`png`); the answer still reports what was made. */
+  format?: string
 }
 
 function readInput(req: Request, edit: boolean): ImagesInput {
@@ -197,7 +213,7 @@ function readInput(req: Request, edit: boolean): ImagesInput {
   if (!prompt.trim()) throw new BadRequest("prompt is required.")
   if (edit && !images.length) throw new BadRequest("image is required for an edit.")
   const model = nativeModelId(String(f.model))
-  return { requested: String(f.model), model, prompt, n: imageCount(f.n), images, imageConfig: imageConfigFrom(f, model) }
+  return { requested: String(f.model), model, prompt, n: imageCount(f.n), images, imageConfig: imageConfigFrom(f, model), format: checkFormat(f.output_format ?? f.outputFormat) }
 }
 
 /** `n`: 1 when absent; otherwise an integer 1..MAX_N (a number, or a numeric multipart string). */
@@ -339,6 +355,8 @@ export async function handleGeminiImages(req: Request, res: Response, sub: strin
   }
   const tok = (k: string) => ok.reduce((s, r) => s + (Number(r.usage?.[k]) || 0), 0)
   const mime = ok[0].mime
+  const made = mime.replace(/^image\//, "").replace("jpg", "jpeg")
+  if (inp.format && inp.format !== made) logger.warn({ model: inp.model, asked: inp.format, made }, "gemini images: output_format not the bytes made; answer reports the real one")
   res.json({
     created: Math.floor(Date.now() / 1000),
     data: ok.map((r) => ({ b64_json: r.data })),

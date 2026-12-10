@@ -24,11 +24,12 @@
  * Gemini image-model request), "off".
  */
 import type { Request as ExpressRequest, Response as ExpressResponse } from "express"
-import { fetchUpstream } from "./upstream.js"
+import { fetchUpstream, UpstreamUnreachableError } from "./upstream.js"
 import { applyModelMap } from "./models.js"
 import { offloadNativeParts } from "./media-offload.js"
 import { handleGeminiNativePassthrough } from "./routes/passthrough.js"
 import { logger } from "./logger.js"
+import { redactErrorMessage } from "./redact.js"
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Json = Record<string, any>
@@ -75,14 +76,18 @@ export function geminiNativeTarget(): NativeTarget | null {
   return null
 }
 
-/** Does this native-format request need the native API (settings the chat conversion would drop)? */
+/**
+ * Does this native-format request need the native API (settings the chat
+ * conversion would drop)? For image models: image settings (and the `images`
+ * mode). For any Gemini model: built-in tools, which have no OpenAI form.
+ */
 export function wantsNative(body: Json, model: string): boolean {
   const m = mode()
-  if (m === "off" || !isGeminiImageModel(model)) return false
-  if (m === "images") return true
+  if (m === "off" || !/^(models\/)?gemini-/i.test(model)) return false
+  const image = isGeminiImageModel(model)
+  if (image && m === "images") return true
   const g = body.generationConfig ?? body.generation_config ?? {}
-  if (g.imageConfig ?? g.image_config) return true
-  // Built-in tools (googleSearch, urlContext, …) have no OpenAI form and are dropped there.
+  if (image && (g.imageConfig ?? g.image_config)) return true
   const tools: unknown[] = Array.isArray(body.tools) ? body.tools : []
   return tools.some((t) => t && typeof t === "object" && Object.keys(t).some((k) => !/^function_?declarations$/i.test(k)))
 }
@@ -104,13 +109,68 @@ function googleShaped(text: string): boolean {
   }
 }
 
+// A body still arriving this long after its last bytes is a stalled upstream
+// (the first-byte timer is off once headers are in), cut with the status it was.
+const BODY_IDLE_MS = () => Number(process.env.GEMINI_BODY_IDLE_MS) || 120_000
+
+/** The response with its whole body read; a gap of BODY_IDLE_MS between chunks fails it. */
+export async function readNativeBody(r: Response): Promise<{ status: number; text: string; headers: Headers }> {
+  const reader = r.body?.getReader()
+  if (!reader) return { status: r.status, text: "", headers: r.headers }
+  const chunks: Buffer[] = []
+  for (;;) {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const stall = new Promise<never>((_, rej) => {
+      timer = setTimeout(() => rej(new UpstreamUnreachableError(`native Gemini response stalled (no body for ${BODY_IDLE_MS() / 1000}s)`, 1)), BODY_IDLE_MS())
+    })
+    let step: { done: boolean; value?: Uint8Array }
+    try {
+      step = await Promise.race([reader.read(), stall])
+    } catch (err) {
+      void reader.cancel().catch(() => {})
+      throw err
+    } finally {
+      clearTimeout(timer)
+    }
+    if (step.done) break
+    if (step.value) chunks.push(Buffer.from(step.value))
+  }
+  return { status: r.status, text: Buffer.concat(chunks).toString("utf8"), headers: r.headers }
+}
+
 /**
- * POST a native request (`path` like `/v1beta/models/x:generateContent`).
- * Returns null when there is no native route here, or the site that took it
- * has no relay yet: the caller serves it through the chat conversion instead.
- * Oversized inline media goes by URL first (see offloadNativeParts).
+ * POST a native request (`path` like `/v1beta/models/x:generateContent`) and
+ * wait for the whole answer. Returns null when there is no native route here,
+ * or the site that took it has no relay yet: the caller serves it through the
+ * chat conversion instead. Oversized inline media goes by URL first (see
+ * offloadNativeParts).
  */
 export async function fetchGeminiNative(path: string, body: Json): Promise<Response | null> {
+  const opened = await openGeminiNative(path, body)
+  if (!opened || opened.noRelay) return null // the relay's 404 was read there
+  let answer: { status: number; text: string; headers: Headers }
+  try {
+    answer = await readNativeBody(opened.res)
+  } catch (err) {
+    // The call went through: an answer cut short or a stalled body is an upstream
+    // failure, not a missing route. Falling back to chat would generate (and bill)
+    // the image a second time.
+    logger.warn({ err, path }, "gemini native: body read failed")
+    const body = JSON.stringify({ error: { code: 502, message: redactErrorMessage(err), status: "UNAVAILABLE" } })
+    return new Response(body, { status: 502, headers: { "content-type": "application/json" } }) as unknown as Response
+  }
+  return new Response(answer.text, { status: answer.status, headers: answer.headers })
+}
+
+interface Opened {
+  /** The upstream's response; for a relay 404 its body is already read (`preread`). */
+  res: Response
+  preread?: boolean
+  noRelay?: boolean
+}
+
+/** Start a native request; a relay 404 is decided here (no relay vs a real answer). */
+export async function openGeminiNative(path: string, body: Json): Promise<Opened | null> {
   const t = geminiNativeTarget()
   if (!t) return null
   // While the pool's sites are still on a build without the relay, don't pay
@@ -125,12 +185,12 @@ export async function fetchGeminiNative(path: string, body: Json): Promise<Respo
     1,
     firstByteMs,
   )
-  if (res.status !== 404 || !t.relay) return res as unknown as Response
+  if (res.status !== 404 || !t.relay) return { res }
   const text = await res.text()
   if (NO_RELAY.test(text)) {
     noRelayUntil = Date.now() + (Number(process.env.GEMINI_NATIVE_RECHECK_MS) || 60_000)
     logger.warn({ path }, "gemini native: site build has no relay — using the chat conversion")
-    return null
+    return { res, preread: true, noRelay: true }
   }
   // Only Google's own 404 (unknown model: `error.status` NOT_FOUND) is an answer.
   // Anything else is a route miss on the way — e.g. Netlify's page for a path an
@@ -138,9 +198,9 @@ export async function fetchGeminiNative(path: string, body: Json): Promise<Respo
   // as it may be just the one site.
   if (!googleShaped(text)) {
     logger.warn({ path }, "gemini native: 404 not from Google — using the chat conversion")
-    return null
+    return { res, preread: true, noRelay: true }
   }
-  return new Response(text, { status: 404, headers: { "content-type": res.headers.get("content-type") ?? "application/json" } })
+  return { res: new Response(text, { status: 404, headers: { "content-type": res.headers.get("content-type") ?? "application/json" } }), preread: true }
 }
 
 // Native paths the site relay forwards.

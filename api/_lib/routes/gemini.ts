@@ -7,7 +7,7 @@ import { WebResShim } from "../web-adapter.js"
 import { redactErrorMessage } from "../redact.js"
 import { logger } from "../logger.js"
 import { redactDeep } from "../redact.js"
-import { wantsNative, fetchGeminiNative, nativeModelId } from "../gemini-native.js"
+import { wantsNative, openGeminiNative, readNativeBody, nativeModelId } from "../gemini-native.js"
 import {
   geminiError,
   toGeminiError,
@@ -84,16 +84,19 @@ export async function handleGemini(req: Request, res: Response) {
   // Decided on the model that would run (MODEL_MAP applied), not the one named.
   const target = nativeModelId(model)
   if (wantsNative(body, target)) {
-    const call = fetchGeminiNative(`/v1beta/models/${encodeURIComponent(target)}:generateContent`, body)
-    // A stream request still waiting after the hold gets its stream opened and
-    // kept alive: a pool job can take minutes, longer than an idle client or
-    // proxy waits. Quicker answers (errors included) keep their real status.
-    let hold: ReturnType<typeof setTimeout> | undefined
-    const quick = stream
-      ? await Promise.race([call, new Promise<"pending">((r) => (hold = setTimeout(() => r("pending"), STREAM_HOLD_MS)))]).finally(() => clearTimeout(hold))
-      : await call
-    if (quick === "pending") return streamNativeSlow(req, res, call, body, model, sse)
-    if (quick) return sendNative(res, quick, stream, sse)
+    const call = callNative(`/v1beta/models/${encodeURIComponent(target)}:generateContent`, body)
+    if (!stream) {
+      const ans = await call
+      if (ans) return sendNative(res, ans)
+    } else {
+      // A stream request still waiting after the hold gets its stream opened and
+      // kept alive: a pool job can take minutes, longer than an idle client or
+      // proxy waits. Quicker answers (errors included) keep their real status.
+      let hold: ReturnType<typeof setTimeout> | undefined
+      const quick = await Promise.race([call, new Promise<"pending">((r) => (hold = setTimeout(() => r("pending"), STREAM_HOLD_MS)))]).finally(() => clearTimeout(hold))
+      if (quick === "pending") return streamNativeSlow(req, res, call, body, model, sse)
+      if (quick) return sendNative(res, quick, stream, sse)
+    }
   }
 
   const oai = geminiToOpenAIRequest(body, model, stream)
@@ -204,38 +207,66 @@ export async function handleGemini(req: Request, res: Response) {
   }
 }
 
+/** A native answer, already in Gemini shape (errors redacted). */
+interface NativeAnswer {
+  status: number
+  body: unknown
+  retryAfter?: string
+}
+
 /**
- * Answer with a native generateContent result. A stream request gets it as a
- * single chunk: the image only exists once it is done, and a non-streaming call
- * is what the pool can run as a background job.
+ * The native generateContent answer for a request, or null when this
+ * deployment has no native route (the caller serves it by chat).
+ *
+ * The whole body is read here, so the hold a stream request races against
+ * covers it too — not just the wait for headers, which would leave a slow image
+ * body producing no downstream bytes. A transport failure is this route's
+ * error: a 502 in Gemini shape, never a thrown OpenAI-shaped one.
  */
-async function sendNative(res: Response, r: globalThis.Response, stream: boolean, sse: boolean) {
-  const out = await readNative(r)
-  if (out.status >= 400) {
-    if (out.status === 429) res.setHeader("retry-after", r.headers.get("retry-after") ?? "5")
-    return res.status(out.status).json(out.body)
+async function callNative(path: string, body: Record<string, any>): Promise<NativeAnswer | null> {
+  let opened
+  try {
+    opened = await openGeminiNative(path, body)
+  } catch (err) {
+    logger.warn({ err, path }, "gemini native: call failed")
+    return { status: 502, body: geminiError(502, redactErrorMessage(err)) }
   }
-  if (!stream) return res.json(out.body)
+  if (!opened || opened.noRelay) return null
+  try {
+    return nativeAnswer(await readNativeBody(opened.res))
+  } catch (err) {
+    logger.warn({ err, path }, "gemini native: body read failed")
+    return { status: 502, body: geminiError(502, redactErrorMessage(err)) }
+  }
+}
+
+/** Answer with a native generateContent result. */
+function sendNative(res: Response, ans: NativeAnswer, stream = false, sse = false) {
+  if (ans.status >= 400) {
+    if (ans.status === 429 || ans.status === 529) res.setHeader("retry-after", ans.retryAfter ?? "5")
+    return res.status(ans.status).json(ans.body)
+  }
+  if (!stream) return res.json(ans.body)
   res.status(200)
   res.setHeader("content-type", sse ? "text/event-stream" : "application/json; charset=utf-8")
   res.setHeader("cache-control", "no-cache")
-  res.end(oneChunk(out.body, sse))
+  res.end(oneChunk(ans.body, sse))
 }
 
-/** A native generateContent answer as status + Gemini-shaped body. */
-async function readNative(r: globalThis.Response): Promise<{ status: number; body: unknown }> {
-  const text = await r.text()
+/** A native answer's status and text as status + Gemini-shaped body. */
+function nativeAnswer(r: { status: number; text: string; headers: Headers }): NativeAnswer {
   let j: any = null
   try {
-    j = JSON.parse(text)
+    j = JSON.parse(r.text)
   } catch {
     /* not JSON */
   }
+  const retryAfter = r.headers.get("retry-after") ?? undefined
   if (r.status >= 400) {
     // Google's own errors are already this shape (a stream wraps them in an array);
     // the pool's and the gateway's are OpenAI-shaped or plain text. Both may name hosts.
     const native = Array.isArray(j) ? j[0] : j
-    return { status: r.status, body: redactDeep(native?.error?.status ? native : toGeminiError(r.status, text)) }
+    return { status: r.status, retryAfter, body: redactDeep(native?.error?.status ? native : toGeminiError(r.status, r.text)) }
   }
   if (!j || typeof j !== "object") return { status: 502, body: geminiError(502, "upstream returned an unreadable response") }
   return { status: 200, body: j }
@@ -250,7 +281,7 @@ const oneChunk = (body: unknown, sse: boolean) => (sse ? `data: ${JSON.stringify
  * as the one chunk. Blank lines are what both forms skip — an SSE comment
  * (`: …`) would trip SDK parsers that only expect `data:` lines.
  */
-async function streamNativeSlow(req: Request, res: Response, call: Promise<globalThis.Response | null>, body: Record<string, any>, model: string, sse: boolean) {
+async function streamNativeSlow(req: Request, res: Response, call: Promise<NativeAnswer | null>, body: Record<string, any>, model: string, sse: boolean) {
   res.status(200)
   res.setHeader("content-type", sse ? "text/event-stream" : "application/json; charset=utf-8")
   res.setHeader("cache-control", "no-cache")
@@ -263,11 +294,11 @@ async function streamNativeSlow(req: Request, res: Response, call: Promise<globa
   const timer = setInterval(beat, NATIVE_KEEPALIVE_MS)
   let out: unknown
   try {
-    const nr = await call
-    out = nr ? (await readNative(nr)).body : await chatAsOneChunk(req, body, model)
+    const ans = await call
+    out = ans ? ans.body : await chatAsOneChunk(req, body, model)
   } catch (err) {
     logger.warn({ err, model }, "gemini native stream failed")
-    out = geminiError(err instanceof UpstreamUnreachableError ? 502 : 500, redactErrorMessage(err))
+    out = geminiError(502, redactErrorMessage(err))
   } finally {
     clearInterval(timer)
   }

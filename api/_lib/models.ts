@@ -31,6 +31,7 @@ export const FALLBACK_MODELS: ModelInfo[] = [
   { id: "gpt-5.4-nano", provider: "openai", context_window: 400_000 },
   { id: "o3", provider: "openai", context_window: 200_000 },
   // Anthropic
+  { id: "claude-fable-5-2", provider: "anthropic", context_window: 1_000_000 },
   { id: "claude-fable-5", provider: "anthropic", context_window: 1_000_000 },
   { id: "claude-opus-5-5", provider: "anthropic", context_window: 1_000_000 },
   { id: "claude-sonnet-5-5", provider: "anthropic", context_window: 1_000_000 },
@@ -52,6 +53,7 @@ const FALLBACK_MAP = new Map(FALLBACK_MODELS.map((m) => [m.id, m]))
 const NETLIFY_DIRECT_ANTHROPIC = [
   "claude-fable-5",
   "claude-fable-5-1",
+  "claude-fable-5-2",
   "claude-haiku-4-5",
   "claude-haiku-4-5-20251001",
   "claude-haiku-5-5",
@@ -464,8 +466,13 @@ export async function fetchUpstreamModels(
   const seen = new Set<string>()
   const models: ModelInfo[] = []
   const probes: ProbeDiag[] = []
+  // Ids that came from a Netlify-gateway source (a site's catalogue, which is
+  // this build's copy of the Gemini set). Live ids from another upstream — a
+  // custom OpenAI-compatible one — are not touched by the Gemini replacement.
+  const gatewayIds = new Set<string>()
   for (const { src, ids, diags } of perSource) {
     probes.push(...diags)
+    const viaGateway = src.baseUrl.includes("/.netlify/ai")
     for (const raw of ids) {
       const vendor = raw.includes("/") ? raw.slice(0, raw.indexOf("/")).toLowerCase() : ""
       if (src.skipVendors && vendor && src.skipVendors.includes(vendor)) continue
@@ -473,6 +480,7 @@ export async function fetchUpstreamModels(
       const id = src.keepPrefix ? raw : stripped.id
       if (seen.has(id)) continue
       seen.add(id)
+      if (viaGateway) gatewayIds.add(id)
       // For kept-prefix ids (OpenRouter) the vendor segment is the truest provider label.
       // Bare gemini-* ids relayed through an OpenAI-format list are still Google's.
       const provider = src.keepPrefix && vendor ? vendor : (stripped.provider ?? (isGeminiId(id) ? "google" : src.provider))
@@ -521,7 +529,7 @@ export async function fetchUpstreamModels(
   const geminiLive = perSource.some(({ src, ids }) => src.name === "gemini" && ids.length > 0)
   if (isNetlifyGateway && !geminiLive) {
     for (let i = models.length - 1; i >= 0; i--) {
-      if (isGeminiId(models[i].id)) {
+      if (isGeminiId(models[i].id) && gatewayIds.has(models[i].id)) {
         seen.delete(models[i].id)
         models.splice(i, 1)
       }

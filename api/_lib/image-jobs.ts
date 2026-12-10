@@ -94,9 +94,10 @@ export async function startImageJob(request: Request, body: unknown): Promise<Re
 }
 
 async function kickWorker(request: Request, id: string): Promise<Response> {
-  // The worker checks the same API key the caller just passed.
+  // The worker checks the same API key the caller just passed (any of the
+  // accepted forms: a native Gemini client may use x-goog-api-key).
   const auth: Record<string, string> = { "content-type": "application/json" }
-  for (const h of ["authorization", "x-api-key"]) {
+  for (const h of ["authorization", "x-api-key", "x-goog-api-key"]) {
     const v = request.headers.get(h)
     if (v) auth[h] = v
   }
