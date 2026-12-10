@@ -122,16 +122,26 @@ export function stripGptImageMultipart(body: Buffer, contentType: string): Buffe
   const s = body.toString("latin1")
   const delim = `--${boundary[1] ?? boundary[2]}`
   const sep = `\r\n${delim}`
-  // Delimiters are whole lines; a boundary-looking token inside a value is data.
-  // A body may open with a preamble (even just CRLF) — keep it as uploaded.
-  let open = 0
-  if (!s.startsWith(delim)) {
-    const i = s.indexOf(sep)
-    if (i < 0) return body
-    open = i + 2
+  // A delimiter is a whole line: the token, then CRLF (a part follows) or "--"
+  // (the end). A boundary-looking token inside a value or a preamble is data.
+  const lineEnd = (at: number) => s.startsWith("\r\n", at) || s.startsWith("--", at)
+  // The body may open with a preamble (even just CRLF), which stays as uploaded.
+  let openAt = -1
+  if (s.startsWith(delim, 0) && lineEnd(delim.length)) openAt = 0
+  for (let i = 0; openAt < 0; ) {
+    const j = s.indexOf(sep, i)
+    if (j < 0) break
+    if (lineEnd(j + sep.length)) openAt = j + 2
+    else i = j + 2
   }
-  const preamble = s.slice(0, open)
-  const parts = s.slice(open + delim.length).split(sep)
+  if (openAt < 0) return body
+  const preamble = s.slice(0, openAt)
+  const tail = s.slice(openAt + delim.length).split(sep)
+  // The last element, when it starts with "--", is the closing delimiter and
+  // whatever follows it (epilogue) — never a field, so never mapped or removed.
+  const closed = tail[tail.length - 1].startsWith("--")
+  const parts = closed ? tail.slice(0, -1) : tail
+  const epilogue = closed ? tail[tail.length - 1] : ""
   // Headers are what name a part (in any order); its value starts after the blank line.
   const valueAt = (p: string) => {
     const at = p.indexOf("\r\n\r\n")
@@ -147,9 +157,11 @@ export function stripGptImageMultipart(body: Buffer, contentType: string): Buffe
   // and re-encoded as UTF-8, from its own value: repeated fields stay independent.
   const modelText = modelParts.map((p) => Buffer.from(valueOf(p), "latin1").toString("utf8").trim())
   const mappedOf = modelText.map((v) => applyModelMap(v))
-  // Dropping response_format is a gpt-image rule; the rename applies to every
-  // model (an alias the upstream doesn't know would otherwise be forwarded as sent).
-  const gpt = modelText.some((v, i) => isGptImage(v) || isGptImage(mappedOf[i]))
+  // response_format is dropped only when every model field is gpt-image: with
+  // conflicting names the upstream may honor any of them (dall-e takes the format).
+  const gpt = modelText.length > 0 && modelText.every((v, i) => isGptImage(v) || isGptImage(mappedOf[i]))
+  // The rename applies to every model (an alias the upstream doesn't know would
+  // otherwise be forwarded as sent).
   const rename = modelText.some((v, i) => mappedOf[i] !== v)
   if (!gpt && !rename) return body
   let changed = false
@@ -164,7 +176,8 @@ export function stripGptImageMultipart(body: Buffer, contentType: string): Buffe
     return p.slice(0, start) + Buffer.from(mappedOf[i], "utf8").toString("latin1") + p.slice(start + valueOf(p).length)
   })
   const kept = gpt ? renamed.filter((p) => !named(p, "response_format")) : renamed
-  return kept.length === parts.length && !changed ? body : Buffer.from(preamble + delim + kept.join(sep), "latin1")
+  if (kept.length === parts.length && !changed) return body
+  return Buffer.from(preamble + delim + kept.join(sep) + (closed ? sep + epilogue : ""), "latin1")
 }
 
 /**
