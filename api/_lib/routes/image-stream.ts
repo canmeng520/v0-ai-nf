@@ -1,5 +1,6 @@
 /**
- * `stream: true` on /images/generations and /images/edits (self-hosted app only).
+ * `stream: true` on /images/generations and /images/edits (self-hosted app;
+ * on a Netlify site only for Gemini image models, see gemini-images.ts).
  *
  * The Netlify AI Gateway refuses streamed image calls ("action stream doesn't
  * support value true"), so partial previews can't be had. Clients written for
@@ -45,13 +46,16 @@ function stripStreamFields(req: Request): void {
 const sse = (res: Response, event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 const sleep = (ms: number) => new Promise<null>((r) => setTimeout(() => r(null), ms))
 
-export async function handleImageStream(req: Request, res: Response, subpath: string) {
+/** Answers an images request in full (JSON); the passthrough unless a route serves its own. */
+type ImagesHandler = (req: Request, res: Response, subpath: string) => Promise<unknown>
+
+export async function handleImageStream(req: Request, res: Response, subpath: string, run: ImagesHandler = handleOpenAIPassthrough) {
   const kind = subpath === "/images/edits" ? "image_edit" : "image_generation"
   stripStreamFields(req)
 
-  // Run the normal passthrough in-process and collect its whole answer.
+  // Run the normal handler in-process and collect its whole answer.
   const shim = new WebResShim()
-  const call = handleOpenAIPassthrough(req, shim as never, subpath).catch((err) => {
+  const call = run(req, shim as never, subpath).catch((err) => {
     logger.error({ err, subpath }, "image stream: passthrough failed")
     if (!shim.headersSent) {
       shim.status(err instanceof UpstreamUnreachableError ? 502 : 500).json({ error: { message: redactErrorMessage(err), type: "upstream_error" } })

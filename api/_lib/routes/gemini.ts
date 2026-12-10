@@ -7,7 +7,7 @@ import { WebResShim } from "../web-adapter.js"
 import { redactErrorMessage } from "../redact.js"
 import { logger } from "../logger.js"
 import { redactDeep } from "../redact.js"
-import { wantsNative, fetchGeminiNative } from "../gemini-native.js"
+import { wantsNative, fetchGeminiNative, nativeModelId } from "../gemini-native.js"
 import {
   geminiError,
   toGeminiError,
@@ -77,8 +77,10 @@ export async function handleGemini(req: Request, res: Response) {
   const sse = req.query.alt === "sse"
 
   // Image settings / built-in tools: the native API, when this deployment has one.
-  if (wantsNative(body, model)) {
-    const nr = await fetchGeminiNative(`/v1beta/models/${encodeURIComponent(model)}:generateContent`, body)
+  // Decided on the model that would run (MODEL_MAP applied), not the one named.
+  const target = nativeModelId(model)
+  if (wantsNative(body, target)) {
+    const nr = await fetchGeminiNative(`/v1beta/models/${encodeURIComponent(target)}:generateContent`, body)
     if (nr) return sendNative(res, nr, stream, sse)
   }
 

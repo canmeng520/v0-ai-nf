@@ -31,6 +31,7 @@ import { handleOpenAIPassthrough } from "./routes/passthrough.js"
 import { handleChatCompletions } from "./routes/chat-completions.js"
 import { handleMessages } from "./routes/messages.js"
 import { handleGeminiRelay } from "./gemini-native.js"
+import { handleGeminiImages, isGeminiImagesCall } from "./routes/gemini-images.js"
 import { logger } from "./logger.js"
 
 const JOB_TTL_MS = 60 * 60_000
@@ -41,7 +42,8 @@ function handlerFor(sub: string): (req: ExpressRequest, res: ExpressResponse) =>
   if (sub === "/chat/completions") return handleChatCompletions
   if (sub === "/messages") return handleMessages
   if (sub.startsWith("/gemini/")) return (req, res) => handleGeminiRelay(req, res, sub.slice("/gemini".length))
-  return (req, res) => handleOpenAIPassthrough(req, res, sub) // images/*, responses
+  // images/*, responses. Gemini image models take the Images API through generateContent (jobs never stream).
+  return (req, res) => (isGeminiImagesCall(req, sub) ? handleGeminiImages(req, res, sub) : handleOpenAIPassthrough(req, res, sub))
 }
 
 const TEXT_OPS = /^\/(chat\/completions|messages|responses)$/

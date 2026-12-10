@@ -8,7 +8,7 @@ import { handleChatCompletions } from "./routes/chat-completions.js"
 import { handleMessages } from "./routes/messages.js"
 import { handleOpenAIPassthrough, handleAnthropicPassthrough } from "./routes/passthrough.js"
 import { handleGemini, handleGeminiModels } from "./routes/gemini.js"
-import { handleGeminiImages, isGeminiImagesRequest } from "./routes/gemini-images.js"
+import { serveGeminiImages, isGeminiImagesCall } from "./routes/gemini-images.js"
 import { fitImageEdit } from "./image-shrink.js"
 import { withRequestContext } from "./request-context.js"
 import { handleImageStream, wantsImageStream } from "./routes/image-stream.js"
@@ -94,9 +94,7 @@ export function createApp() {
     const run = async () => {
       const gsub = req.path.slice("/v1".length)
       // Gemini image models answer through generateContent, not an images endpoint.
-      if (req.method === "POST" && (gsub === "/images/generations" || gsub === "/images/edits") && isGeminiImagesRequest(req)) {
-        return handleGeminiImages(req, res, gsub)
-      }
+      if (isGeminiImagesCall(req, gsub)) return serveGeminiImages(req, res, gsub)
       if (req.method === "POST" && req.path === "/v1/images/edits") {
         const reject = await fitImageEdit(req)
         if (reject) return res.status(reject.status).json({ error: { message: reject.message, type: "invalid_request_error", code: "request_too_large" } })

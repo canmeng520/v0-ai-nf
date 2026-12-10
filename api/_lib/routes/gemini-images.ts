@@ -9,7 +9,8 @@
  * goes through the chat conversion instead, which carries no image settings.
  */
 import type { Request, Response } from "express"
-import { fetchGeminiNative, isGeminiImageModel } from "../gemini-native.js"
+import { fetchGeminiNative, isGeminiImageModel, nativeModelId } from "../gemini-native.js"
+import { handleImageStream, wantsImageStream } from "./image-stream.js"
 import { parseMultipart, fieldName } from "../image-shrink.js"
 import { runChat } from "./gemini.js"
 import { redactErrorMessage } from "../redact.js"
@@ -18,7 +19,10 @@ import { logger } from "../logger.js"
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Json = Record<string, any>
 
-const MAX_N = 4
+// The Images API's range for n. Each image is its own generateContent call;
+// at most N_PARALLEL run at once.
+const MAX_N = 10
+const N_PARALLEL = 4
 // Aspect ratios Gemini image models take (NB3 adds the 1:4 … 8:1 extremes).
 const RATIOS = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9", "1:4", "4:1", "1:8", "8:1"]
 
@@ -39,7 +43,24 @@ export function imagesRequestModel(req: Request): string | undefined {
   return typeof m === "string" ? m : undefined
 }
 
-export const isGeminiImagesRequest = (req: Request) => isGeminiImageModel(imagesRequestModel(req))
+/** Whether the model that would run (MODEL_MAP applied) is a Gemini image model. */
+export function isGeminiImagesRequest(req: Request): boolean {
+  const m = imagesRequestModel(req)
+  return Boolean(m) && isGeminiImageModel(nativeModelId(m!))
+}
+
+/** An Images API call (`sub` = path after /v1) that a Gemini image model serves. Every entry point asks this. */
+export const isGeminiImagesCall = (req: Request, sub: string) =>
+  req.method === "POST" && (sub === "/images/generations" || sub === "/images/edits") && isGeminiImagesRequest(req)
+
+/**
+ * POST /v1/images/generations | /v1/images/edits for a Gemini image model.
+ * `stream: true` gets the same SSE answer gpt-image streams get (the image as
+ * the `*.completed` event; Gemini makes no partial images either).
+ */
+export function serveGeminiImages(req: Request, res: Response, sub: string) {
+  return wantsImageStream(req) ? handleImageStream(req, res, sub, handleGeminiImages) : handleGeminiImages(req, res, sub)
+}
 
 function boundaryOf(req: Request): string | null {
   const m = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(String(req.headers["content-type"] ?? ""))
@@ -109,6 +130,9 @@ function imagePart(v: unknown): Json {
 }
 
 interface ImagesInput {
+  /** As the client named it (the chat pipeline applies MODEL_MAP itself). */
+  requested: string
+  /** The native id: MODEL_MAP applied, prefixes dropped. */
   model: string
   prompt: string
   n: number
@@ -126,9 +150,14 @@ function readInput(req: Request, edit: boolean): ImagesInput {
     f = {}
     for (const p of parts) {
       const name = fieldName(p.head)
-      if (/^image(\[\])?$/.test(name) || name === "images[]") {
-        const mime = /^content-type:\s*([^\r\n;]+)/im.exec(p.head)?.[1]?.trim().toLowerCase() || "image/png"
-        images.push({ inlineData: { mimeType: mime === "application/octet-stream" ? "image/png" : mime, data: p.data.toString("base64") } })
+      // image, image[], image[0], … (as shrinkMultipart reads them), and images[…].
+      if (/^images?(\[\d*\])?$/.test(name)) {
+        const mime = /^content-type:\s*([^\r\n;]+)/im.exec(p.head)?.[1]?.trim().toLowerCase() || ""
+        if (/filename=/i.test(p.head) || mime.startsWith("image/") || mime === "application/octet-stream") {
+          images.push({ inlineData: { mimeType: mime.startsWith("image/") ? mime : "image/png", data: p.data.toString("base64") } })
+        } else {
+          images.push(imagePart(p.data.toString("utf8").trim())) // a URL or base64 sent as a text field
+        }
       } else if (name === "mask") {
         f.mask = true
       } else {
@@ -144,8 +173,15 @@ function readInput(req: Request, edit: boolean): ImagesInput {
   const prompt = typeof f.prompt === "string" ? f.prompt : ""
   if (!prompt.trim()) throw new BadRequest("prompt is required.")
   if (edit && !images.length) throw new BadRequest("image is required for an edit.")
-  const n = Math.min(Math.max(Number.parseInt(String(f.n ?? 1), 10) || 1, 1), MAX_N)
-  return { model: String(f.model), prompt, n, images, imageConfig: imageConfigFrom(f) }
+  return { requested: String(f.model), model: nativeModelId(String(f.model)), prompt, n: imageCount(f.n), images, imageConfig: imageConfigFrom(f) }
+}
+
+/** `n`: 1 when absent; otherwise an integer 1..MAX_N (a number, or a numeric multipart string). */
+function imageCount(v: unknown): number {
+  if (v === undefined || v === null || v === "") return 1
+  const n = typeof v === "number" ? v : typeof v === "string" && /^\s*\d+\s*$/.test(v) ? Number(v) : NaN
+  if (!Number.isInteger(n) || n < 1 || n > MAX_N) throw new BadRequest(`n must be an integer from 1 to ${MAX_N}.`)
+  return n
 }
 
 /** First image (data + mime) and any text from a native response. */
@@ -207,7 +243,7 @@ async function oneViaChat(req: Request, inp: ImagesInput): Promise<One> {
     return { type: "image_url", image_url: { url } }
   })
   content.push({ type: "text", text: inp.prompt })
-  const r = await runChat(req, { model: inp.model, messages: [{ role: "user", content }] })
+  const r = await runChat(req, { model: inp.requested, messages: [{ role: "user", content }] })
   const text = await r.text()
   let j: any = null
   try {
@@ -243,10 +279,21 @@ export async function handleGeminiImages(req: Request, res: Response, sub: strin
     }
     return oneViaChat(req, inp)
   }
-  // The first tells whether there is a native route; the rest run side by side.
-  const first = await one()
-  const results = [first, ...(await Promise.all(Array.from({ length: inp.n - 1 }, one)))]
+  // The first tells whether there is a native route; the rest run side by side, N_PARALLEL at a time.
+  const results: One[] = [await one()]
+  let left = inp.n - 1
+  await Promise.all(
+    Array.from({ length: Math.min(left, N_PARALLEL) }, async () => {
+      while (left > 0) {
+        left--
+        results.push(await one())
+      }
+    }),
+  )
+  // A batch where some images failed still answers with the ones made: they
+  // are generated (and billed) already. Only an all-failed batch is an error.
   const ok = results.filter((r): r is Extract<One, { data: string }> => "data" in r)
+  if (ok.length < results.length) logger.warn({ model: inp.model, n: inp.n, made: ok.length }, "gemini images: part of the batch failed")
   if (!ok.length) {
     const e = (results[0] as Extract<One, { error: unknown }>).error
     if (e.status === 429) res.setHeader("retry-after", "5")

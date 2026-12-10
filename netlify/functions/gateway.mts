@@ -19,6 +19,7 @@ import { runDiag } from "../../api/_lib/diag.js"
 import { logger } from "../../api/_lib/logger.js"
 import { submitImageJob, startImageJob, pollImageJob, readJobStream } from "../../api/_lib/image-jobs.js"
 import { handleGeminiRelay } from "../../api/_lib/gemini-native.js"
+import { serveGeminiImages, isGeminiImagesCall } from "../../api/_lib/routes/gemini-images.js"
 
 export default async function handler(request: Request): Promise<Response> {
   const url = new URL(request.url)
@@ -136,7 +137,10 @@ export default async function handler(request: Request): Promise<Response> {
     // Image models (gpt-image-*): /v1/images/generations etc., JSON bodies.
     if (path.startsWith("/v1/images/")) {
       if (!authed()) return
-      await handleOpenAIPassthrough(r, xres, path.slice("/v1".length))
+      const sub = path.slice("/v1".length)
+      // Gemini image models answer through generateContent (see gemini-images.ts).
+      if (isGeminiImagesCall(r, sub)) await serveGeminiImages(r, xres, sub)
+      else await handleOpenAIPassthrough(r, xres, sub)
       return
     }
 

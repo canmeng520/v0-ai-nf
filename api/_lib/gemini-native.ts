@@ -25,6 +25,7 @@
  */
 import type { Request as ExpressRequest, Response as ExpressResponse } from "express"
 import { fetchUpstream } from "./upstream.js"
+import { applyModelMap } from "./models.js"
 import { offloadNativeParts } from "./media-offload.js"
 import { handleGeminiNativePassthrough } from "./routes/passthrough.js"
 import { logger } from "./logger.js"
@@ -38,6 +39,13 @@ const mode = () => (process.env.GEMINI_NATIVE || "auto").toLowerCase()
 /** Gemini models that make images (nano-banana-*, *-image). */
 export const isGeminiImageModel = (model: unknown) =>
   typeof model === "string" && /^(models\/)?(google\/)?gemini-[\w.-]*(image|banana)/i.test(model)
+
+/**
+ * The id a native call uses for a client's model: MODEL_MAP applied (as the
+ * chat pipeline does, so an image setting can't change which model runs), then
+ * the `models/` and `google/` prefixes dropped (the path already says models/).
+ */
+export const nativeModelId = (model: string) => applyModelMap(model).replace(/^models\//i, "").replace(/^google\//i, "")
 
 interface NativeTarget {
   /** Full URL for a native path such as `/v1beta/models/x:generateContent`. */
@@ -79,8 +87,10 @@ export function wantsNative(body: Json, model: string): boolean {
   return tools.some((t) => t && typeof t === "object" && Object.keys(t).some((k) => !/^function_?declarations$/i.test(k)))
 }
 
-// The site build without the relay: our own JSON 404 for the path.
-const NO_RELAY = /Not found: POST \/v1\/gemini\//
+// The site build without the relay: our own JSON 404 for the path, sync
+// (/v1/gemini/…) or job (/v1/jobs/gemini/…). A 404 from Google itself (unknown
+// model) is Google-shaped and passes through as the answer.
+const NO_RELAY = /Not found: POST \/v1\/(jobs\/)?gemini\//
 let noRelayUntil = 0
 
 /**
