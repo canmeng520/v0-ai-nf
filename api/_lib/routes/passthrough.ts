@@ -216,11 +216,10 @@ export function stripGptImageMultipart(body: Buffer, contentType: string): Buffe
     return p.slice(0, start) + Buffer.from(mappedOf[i], "utf8").toString("latin1") + p.slice(start + valueOf(p).length)
   })
   const kept = gpt ? renamed.filter((p) => !named(p, "response_format")) : renamed
+  if (kept.length === parts.length && !changed) return body
   // Parts are body-only (no delimiter line), so each is rejoined with the whole
   // `\r\n--boundary\r\n` line — the CRLF that ends it is part of the line.
-  const joined = kept.join(`${sep}\r\n`)
-  if (kept.length === parts.length && !changed) return body
-  return Buffer.from(head + joined + (tailAt < 0 ? "" : s.slice(tailAt)), "latin1")
+  return Buffer.from(head + kept.join(`${sep}\r\n`) + (tailAt < 0 ? "" : s.slice(tailAt)), "latin1")
 }
 
 /**
