@@ -21,6 +21,10 @@ import {
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+// How long a stream request may go without a response (status + headers).
+const STREAM_HOLD_MS = Number(process.env.GEMINI_STREAM_HOLD_MS ?? 8000)
+const NATIVE_KEEPALIVE_MS = 10_000
+
 /** `/v1beta/models/{rest}` or `/v1/models/{rest}` → `{rest}`. */
 const restOf = (req: Request) => req.path.replace(/^\/v1(beta)?\/models\/?/, "")
 
@@ -80,8 +84,16 @@ export async function handleGemini(req: Request, res: Response) {
   // Decided on the model that would run (MODEL_MAP applied), not the one named.
   const target = nativeModelId(model)
   if (wantsNative(body, target)) {
-    const nr = await fetchGeminiNative(`/v1beta/models/${encodeURIComponent(target)}:generateContent`, body)
-    if (nr) return sendNative(res, nr, stream, sse)
+    const call = fetchGeminiNative(`/v1beta/models/${encodeURIComponent(target)}:generateContent`, body)
+    // A stream request still waiting after the hold gets its stream opened and
+    // kept alive: a pool job can take minutes, longer than an idle client or
+    // proxy waits. Quicker answers (errors included) keep their real status.
+    let hold: ReturnType<typeof setTimeout> | undefined
+    const quick = stream
+      ? await Promise.race([call, new Promise<"pending">((r) => (hold = setTimeout(() => r("pending"), STREAM_HOLD_MS)))]).finally(() => clearTimeout(hold))
+      : await call
+    if (quick === "pending") return streamNativeSlow(req, res, call, body, model, sse)
+    if (quick) return sendNative(res, quick, stream, sse)
   }
 
   const oai = geminiToOpenAIRequest(body, model, stream)
@@ -133,7 +145,7 @@ export async function handleGemini(req: Request, res: Response) {
     res.setHeader("cache-control", "no-cache")
     res.flushHeaders?.()
   }
-  const grace = setTimeout(open, Number(process.env.GEMINI_STREAM_HOLD_MS ?? 8000))
+  const grace = setTimeout(open, STREAM_HOLD_MS)
   let sent = 0
   const emit = (obj: unknown) => {
     open()
@@ -198,6 +210,20 @@ export async function handleGemini(req: Request, res: Response) {
  * is what the pool can run as a background job.
  */
 async function sendNative(res: Response, r: globalThis.Response, stream: boolean, sse: boolean) {
+  const out = await readNative(r)
+  if (out.status >= 400) {
+    if (out.status === 429) res.setHeader("retry-after", r.headers.get("retry-after") ?? "5")
+    return res.status(out.status).json(out.body)
+  }
+  if (!stream) return res.json(out.body)
+  res.status(200)
+  res.setHeader("content-type", sse ? "text/event-stream" : "application/json; charset=utf-8")
+  res.setHeader("cache-control", "no-cache")
+  res.end(oneChunk(out.body, sse))
+}
+
+/** A native generateContent answer as status + Gemini-shaped body. */
+async function readNative(r: globalThis.Response): Promise<{ status: number; body: unknown }> {
   const text = await r.text()
   let j: any = null
   try {
@@ -207,16 +233,57 @@ async function sendNative(res: Response, r: globalThis.Response, stream: boolean
   }
   if (r.status >= 400) {
     // Google's own errors are already this shape (a stream wraps them in an array);
-    // the pool's and the gateway's are OpenAI-shaped.
+    // the pool's and the gateway's are OpenAI-shaped or plain text. Both may name hosts.
     const native = Array.isArray(j) ? j[0] : j
-    const body = native?.error?.status ? redactDeep(native) : toGeminiError(r.status, text)
-    if (r.status === 429) res.setHeader("retry-after", r.headers.get("retry-after") ?? "5")
-    return res.status(r.status).json(body)
+    return { status: r.status, body: redactDeep(native?.error?.status ? native : toGeminiError(r.status, text)) }
   }
-  if (!j || typeof j !== "object") return res.status(502).json(geminiError(502, "upstream returned an unreadable response"))
-  if (!stream) return res.json(j)
+  if (!j || typeof j !== "object") return { status: 502, body: geminiError(502, "upstream returned an unreadable response") }
+  return { status: 200, body: j }
+}
+
+/** The whole answer of a stream request as its single chunk. */
+const oneChunk = (body: unknown, sse: boolean) => (sse ? `data: ${JSON.stringify(body)}\r\n\r\n` : `[${JSON.stringify(body)}]`)
+
+/**
+ * Stream request, native call still running past the hold: send the 200 now and
+ * a blank line every NATIVE_KEEPALIVE_MS until the answer (or an error) goes out
+ * as the one chunk. Blank lines are what both forms skip — an SSE comment
+ * (`: …`) would trip SDK parsers that only expect `data:` lines.
+ */
+async function streamNativeSlow(req: Request, res: Response, call: Promise<globalThis.Response | null>, body: Record<string, any>, model: string, sse: boolean) {
   res.status(200)
   res.setHeader("content-type", sse ? "text/event-stream" : "application/json; charset=utf-8")
   res.setHeader("cache-control", "no-cache")
-  res.end(sse ? `data: ${JSON.stringify(j)}\r\n\r\n` : `[${JSON.stringify(j)}]`)
+  res.setHeader("x-accel-buffering", "no")
+  res.flushHeaders?.()
+  const beat = () => {
+    if (!res.writableEnded && !res.destroyed) res.write("\n")
+  }
+  beat()
+  const timer = setInterval(beat, NATIVE_KEEPALIVE_MS)
+  let out: unknown
+  try {
+    const nr = await call
+    out = nr ? (await readNative(nr)).body : await chatAsOneChunk(req, body, model)
+  } catch (err) {
+    logger.warn({ err, model }, "gemini native stream failed")
+    out = geminiError(err instanceof UpstreamUnreachableError ? 502 : 500, redactErrorMessage(err))
+  } finally {
+    clearInterval(timer)
+  }
+  if (!res.writableEnded && !res.destroyed) res.end(oneChunk(out, sse))
+}
+
+/** The chat conversion, non-streaming, for a stream that is already open (the site had no relay). */
+async function chatAsOneChunk(req: Request, body: Record<string, any>, model: string): Promise<unknown> {
+  const oai = geminiToOpenAIRequest(body, model, false)
+  if (!(oai.messages as unknown[]).length) return geminiError(400, "contents is not specified")
+  const r = await runChat(req, oai)
+  const text = await r.text()
+  if (r.status >= 400) return toGeminiError(r.status, text)
+  try {
+    return openAIToGeminiResponse(JSON.parse(text), model)
+  } catch {
+    return geminiError(502, "upstream returned an unreadable response")
+  }
 }

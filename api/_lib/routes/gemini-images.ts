@@ -11,8 +11,10 @@
 import type { Request, Response } from "express"
 import { fetchGeminiNative, isGeminiImageModel, nativeModelId } from "../gemini-native.js"
 import { handleImageStream, wantsImageStream } from "./image-stream.js"
-import { parseMultipart, fieldName } from "../image-shrink.js"
+import { parseMultipart, fieldName } from "../multipart.js"
 import { runChat } from "./gemini.js"
+import { openAIToGeminiResponse } from "../gemini.js"
+import { UpstreamUnreachableError } from "../upstream.js"
 import { redactErrorMessage } from "../redact.js"
 import { logger } from "../logger.js"
 
@@ -23,8 +25,21 @@ type Json = Record<string, any>
 // at most N_PARALLEL run at once.
 const MAX_N = 10
 const N_PARALLEL = 4
-// Aspect ratios Gemini image models take (NB3 adds the 1:4 … 8:1 extremes).
-const RATIOS = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9", "1:4", "4:1", "1:8", "8:1"]
+// Aspect ratios every Gemini image model takes; NB3 adds the 1:4 … 8:1 extremes.
+const RATIOS = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"]
+const EXTREME_RATIOS = ["1:4", "4:1", "1:8", "8:1"]
+const TIERS = ["1K", "2K", "4K", "8K"]
+
+/**
+ * What a model takes, for settings this route infers from `size`. Explicit
+ * aspect_ratio / image_size values go as sent (Google judges them), except an
+ * image size for a model that takes none.
+ */
+function modelCaps(model: string): { sizes: boolean; maxTier: string; ratios: string[] } {
+  if (/gemini-2\.5-flash-image/i.test(model)) return { sizes: false, maxTier: "1K", ratios: RATIOS } // 1K only, no imageSize field
+  if (/nano-banana-3/i.test(model)) return { sizes: true, maxTier: "8K", ratios: [...RATIOS, ...EXTREME_RATIOS] }
+  return { sizes: true, maxTier: "4K", ratios: RATIOS }
+}
 
 class BadRequest extends Error {}
 
@@ -67,12 +82,12 @@ function boundaryOf(req: Request): string | null {
   return m ? (m[1] ?? m[2]) : null
 }
 
-/** Snap w:h to the nearest supported ratio (by log distance). */
-function nearestRatio(w: number, h: number): string {
+/** Snap w:h to the nearest of `ratios` (by log distance). */
+function nearestRatio(w: number, h: number, ratios: string[]): string {
   const want = Math.log(w / h)
-  let best = RATIOS[0]
+  let best = ratios[0]
   let bestD = Infinity
-  for (const r of RATIOS) {
+  for (const r of ratios) {
     const [a, b] = r.split(":").map(Number)
     const d = Math.abs(Math.log(a / b) - want)
     if (d < bestD) [best, bestD] = [r, d]
@@ -84,10 +99,13 @@ function nearestRatio(w: number, h: number): string {
  * imageConfig from gpt-image-style fields:
  *   size: "1024x1536" (ratio snapped, tier from the long side), "2K", "16:9", "auto"
  *   aspect_ratio / image_size: Gemini's own values, win over size.
- * 1K is every model's default, so it is only sent when asked for by name
- * (gemini-2.5-flash-image takes no imageSize at all).
+ * 1K is every model's default, so it is only sent when asked for by name. A
+ * size the model can't make is snapped down to what it can (ratio set, top
+ * tier); gemini-2.5-flash-image takes no imageSize at all, so naming a bigger
+ * one there is a 400.
  */
-export function imageConfigFrom(b: Json): Json {
+export function imageConfigFrom(b: Json, model: string): Json {
+  const caps = modelCaps(model)
   const cfg: Json = {}
   const size = typeof b.size === "string" ? b.size.trim() : ""
   let m: RegExpExecArray | null
@@ -95,10 +113,11 @@ export function imageConfigFrom(b: Json): Json {
     const w = Number(m[1])
     const h = Number(m[2])
     if (w > 0 && h > 0) {
-      cfg.aspectRatio = nearestRatio(w, h)
+      cfg.aspectRatio = nearestRatio(w, h, caps.ratios)
       const long = Math.max(w, h)
       const tier = long <= 1408 ? "1K" : long <= 2816 ? "2K" : long <= 5632 ? "4K" : "8K"
-      if (tier !== "1K") cfg.imageSize = tier
+      const capped = TIERS[Math.min(TIERS.indexOf(tier), TIERS.indexOf(caps.maxTier))]
+      if (capped !== "1K") cfg.imageSize = capped
     }
   } else if (/^\d+(\.\d+)?k$/i.test(size)) {
     cfg.imageSize = size.toUpperCase()
@@ -111,6 +130,10 @@ export function imageConfigFrom(b: Json): Json {
   if (typeof ar === "string" && ar) cfg.aspectRatio = ar
   const is = b.image_size ?? b.imageSize ?? b.resolution
   if (typeof is === "string" && is) cfg.imageSize = is.toUpperCase()
+  if (!caps.sizes && cfg.imageSize) {
+    if (cfg.imageSize !== "1K") throw new BadRequest(`${model} makes 1K images only; it takes no image size (got '${cfg.imageSize}'). Pick a model such as gemini-3-pro-image for 2K/4K.`)
+    delete cfg.imageSize // 1K is all it makes; the field itself is refused
+  }
   return cfg
 }
 
@@ -173,7 +196,8 @@ function readInput(req: Request, edit: boolean): ImagesInput {
   const prompt = typeof f.prompt === "string" ? f.prompt : ""
   if (!prompt.trim()) throw new BadRequest("prompt is required.")
   if (edit && !images.length) throw new BadRequest("image is required for an edit.")
-  return { requested: String(f.model), model: nativeModelId(String(f.model)), prompt, n: imageCount(f.n), images, imageConfig: imageConfigFrom(f) }
+  const model = nativeModelId(String(f.model))
+  return { requested: String(f.model), model, prompt, n: imageCount(f.n), images, imageConfig: imageConfigFrom(f, model) }
 }
 
 /** `n`: 1 when absent; otherwise an integer 1..MAX_N (a number, or a numeric multipart string). */
@@ -230,10 +254,18 @@ async function oneNative(inp: ImagesInput): Promise<One | null> {
     const e = Array.isArray(j) ? j[0] : j
     return { error: { status: r.status, message: redactErrorMessage(new Error(String(e?.error?.message ?? (text || `HTTP ${r.status}`)))) } }
   }
+  if (!j || typeof j !== "object") return UNREADABLE
+  return fromNative(j)
+}
+
+/** A 200 whose body is not JSON (cut short, an HTML page): the upstream's fault, not the request's. */
+const UNREADABLE: One = { error: { status: 502, message: "upstream returned an unreadable response" } }
+
+/** The image (or why there is none) from a native generateContent answer. */
+function fromNative(j: Json): One {
   const out = nativeImage(j)
-  if (!out.data) return { error: { status: 400, message: `The model returned no image${out.text ? `: ${out.text.replace(/\.$/, "")}` : out.finish ? ` (${out.finish})` : ""}.`, code: "no_image" } }
-  const u = j?.usageMetadata
-  return { data: out.data, mime: out.mime ?? "image/png", usage: u }
+  if (!out.data) return { error: { status: 400, message: `The model returned no image${out.text ? `: ${out.text.slice(0, 500).replace(/\.$/, "")}` : out.finish ? ` (${out.finish})` : ""}.`, code: "no_image" } }
+  return { data: out.data, mime: out.mime ?? "image/png", usage: j.usageMetadata }
 }
 
 /** One image through the chat conversion (no image settings). */
@@ -251,14 +283,10 @@ async function oneViaChat(req: Request, inp: ImagesInput): Promise<One> {
   } catch {
     /* not JSON */
   }
-  if (r.status >= 400) return { error: { status: r.status, message: String(j?.error?.message ?? (text || `HTTP ${r.status}`)) } }
-  const msg = j?.choices?.[0]?.message ?? {}
-  const a = msg.audio
-  if (typeof a?.data !== "string" || !a.data) {
-    const said = typeof msg.content === "string" ? msg.content.replace(/<think>[\s\S]*?<\/think>/g, "").trim() : ""
-    return { error: { status: 400, message: `The model returned no image${said ? `: ${said.slice(0, 500)}` : ""}.`, code: "no_image" } }
-  }
-  return { data: a.data, mime: String(a.extra_content?.google?.mime_type ?? "image/png") }
+  if (r.status >= 400) return { error: { status: r.status, message: redactErrorMessage(new Error(String(j?.error?.message ?? (text || `HTTP ${r.status}`)))) } }
+  if (!j || typeof j !== "object") return UNREADABLE
+  // The converter /v1beta uses: the image may come as message.audio or as an image_url content part.
+  return fromNative(openAIToGeminiResponse(j, inp.model))
 }
 
 /** POST /v1/images/generations | /v1/images/edits with a Gemini image model. */
@@ -271,13 +299,20 @@ export async function handleGeminiImages(req: Request, res: Response, sub: strin
     throw err
   }
   let viaChat = false
+  // Never throws: a dropped connection or a body cut short is this image's
+  // error, so the images of a batch already made (and billed) still go out.
   const one = async (): Promise<One> => {
-    if (!viaChat) {
-      const r = await oneNative(inp)
-      if (r) return r
-      viaChat = true
+    try {
+      if (!viaChat) {
+        const r = await oneNative(inp)
+        if (r) return r
+        viaChat = true
+      }
+      return await oneViaChat(req, inp)
+    } catch (err) {
+      logger.warn({ err, model: inp.model }, "gemini images: one image failed")
+      return { error: { status: err instanceof UpstreamUnreachableError ? 502 : 500, message: redactErrorMessage(err) } }
     }
-    return oneViaChat(req, inp)
   }
   // The first tells whether there is a native route; the rest run side by side, N_PARALLEL at a time.
   const results: One[] = [await one()]

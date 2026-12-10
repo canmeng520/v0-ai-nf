@@ -93,6 +93,17 @@ export function wantsNative(body: Json, model: string): boolean {
 const NO_RELAY = /Not found: POST \/v1\/(jobs\/)?gemini\//
 let noRelayUntil = 0
 
+/** A Google API error body (`{error: {code, message, status}}`, a stream wraps it in an array). */
+function googleShaped(text: string): boolean {
+  try {
+    const j = JSON.parse(text)
+    const e = (Array.isArray(j) ? j[0] : j)?.error
+    return typeof e?.status === "string" && typeof e?.code === "number"
+  } catch {
+    return false
+  }
+}
+
 /**
  * POST a native request (`path` like `/v1beta/models/x:generateContent`).
  * Returns null when there is no native route here, or the site that took it
@@ -119,6 +130,14 @@ export async function fetchGeminiNative(path: string, body: Json): Promise<Respo
   if (NO_RELAY.test(text)) {
     noRelayUntil = Date.now() + (Number(process.env.GEMINI_NATIVE_RECHECK_MS) || 60_000)
     logger.warn({ path }, "gemini native: site build has no relay — using the chat conversion")
+    return null
+  }
+  // Only Google's own 404 (unknown model: `error.status` NOT_FOUND) is an answer.
+  // Anything else is a route miss on the way — e.g. Netlify's page for a path an
+  // older site doesn't bind at all — so this request goes by chat; no cooldown,
+  // as it may be just the one site.
+  if (!googleShaped(text)) {
+    logger.warn({ path }, "gemini native: 404 not from Google — using the chat conversion")
     return null
   }
   return new Response(text, { status: 404, headers: { "content-type": res.headers.get("content-type") ?? "application/json" } })

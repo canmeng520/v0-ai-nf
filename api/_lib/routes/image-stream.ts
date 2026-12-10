@@ -12,7 +12,7 @@
  */
 import type { Request, Response } from "express"
 import { handleOpenAIPassthrough } from "./passthrough.js"
-import { parseMultipart, buildMultipart, fieldName } from "../image-shrink.js"
+import { parseMultipart, buildMultipart, fieldName } from "../multipart.js"
 import { WebResShim } from "../web-adapter.js"
 import { UpstreamUnreachableError } from "../upstream.js"
 import { redactErrorMessage } from "../redact.js"
