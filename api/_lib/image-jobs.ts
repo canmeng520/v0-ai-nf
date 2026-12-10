@@ -9,7 +9,8 @@
  *   POST /v1/jobs/<route>       stash the request in Netlify Blobs, kick
  *                               `image-job-background`, answer 202 {id}
  *                               (<route>: images/<op>, chat/completions,
- *                               messages, responses; text routes may stream)
+ *                               messages, responses, gemini/v1beta/…;
+ *                               text routes may stream)
  *   (background)                replay the stashed request through the normal
  *                               route handler, store status + body
  *   GET  /v1/jobs/<id>          202 {status:"pending"} until done, then the
@@ -29,15 +30,17 @@ import { toExpressReq, WebResShim } from "./web-adapter.js"
 import { handleOpenAIPassthrough } from "./routes/passthrough.js"
 import { handleChatCompletions } from "./routes/chat-completions.js"
 import { handleMessages } from "./routes/messages.js"
+import { handleGeminiRelay } from "./gemini-native.js"
 import { logger } from "./logger.js"
 
 const JOB_TTL_MS = 60 * 60_000
-const OPS = /^\/(images\/(generations|edits|variations)|chat\/completions|messages|responses)$/
+const OPS = /^\/(images\/(generations|edits|variations)|chat\/completions|messages|responses|gemini\/v1beta\/(models\/[^/]+:generateContent|interactions))$/
 
 /** Run one stashed request through the same handler the sync route uses. */
 function handlerFor(sub: string): (req: ExpressRequest, res: ExpressResponse) => Promise<unknown> {
   if (sub === "/chat/completions") return handleChatCompletions
   if (sub === "/messages") return handleMessages
+  if (sub.startsWith("/gemini/")) return (req, res) => handleGeminiRelay(req, res, sub.slice("/gemini".length))
   return (req, res) => handleOpenAIPassthrough(req, res, sub) // images/*, responses
 }
 

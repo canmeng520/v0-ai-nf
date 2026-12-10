@@ -6,6 +6,8 @@ import { parseSseStream, safeCancel } from "../sse.js"
 import { WebResShim } from "../web-adapter.js"
 import { redactErrorMessage } from "../redact.js"
 import { logger } from "../logger.js"
+import { redactDeep } from "../redact.js"
+import { wantsNative, fetchGeminiNative } from "../gemini-native.js"
 import {
   geminiError,
   toGeminiError,
@@ -27,7 +29,7 @@ const restOf = (req: Request) => req.path.replace(/^\/v1(beta)?\/models\/?/, "")
  * conversion, stream watchdogs all apply) and hand back its Web Response.
  * Aborting `res` cancels the inner stream, which cancels the upstream.
  */
-async function runChat(req: Request, body: Record<string, unknown>): Promise<globalThis.Response> {
+export async function runChat(req: Request, body: Record<string, unknown>): Promise<globalThis.Response> {
   const shim = new WebResShim()
   const headers: Record<string, string> = {}
   for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers[k] = v
@@ -72,6 +74,14 @@ export async function handleGemini(req: Request, res: Response) {
   }
 
   const stream = action === "streamGenerateContent"
+  const sse = req.query.alt === "sse"
+
+  // Image settings / built-in tools: the native API, when this deployment has one.
+  if (wantsNative(body, model)) {
+    const nr = await fetchGeminiNative(`/v1beta/models/${encodeURIComponent(model)}:generateContent`, body)
+    if (nr) return sendNative(res, nr, stream, sse)
+  }
+
   const oai = geminiToOpenAIRequest(body, model, stream)
   if (!(oai.messages as unknown[]).length) return res.status(400).json(geminiError(400, "contents is not specified"))
 
@@ -95,7 +105,6 @@ export async function handleGemini(req: Request, res: Response) {
   }
 
   // Streaming: `?alt=sse` (what the SDKs use) → SSE; otherwise a streamed JSON array.
-  const sse = req.query.alt === "sse"
   const src = rb.getReader()
   res.on("close", () => safeCancel(src))
   const body2 = new ReadableStream<Uint8Array>({
@@ -179,4 +188,33 @@ export async function handleGemini(req: Request, res: Response) {
       res.end()
     }
   }
+}
+
+/**
+ * Answer with a native generateContent result. A stream request gets it as a
+ * single chunk: the image only exists once it is done, and a non-streaming call
+ * is what the pool can run as a background job.
+ */
+async function sendNative(res: Response, r: globalThis.Response, stream: boolean, sse: boolean) {
+  const text = await r.text()
+  let j: any = null
+  try {
+    j = JSON.parse(text)
+  } catch {
+    /* not JSON */
+  }
+  if (r.status >= 400) {
+    // Google's own errors are already this shape (a stream wraps them in an array);
+    // the pool's and the gateway's are OpenAI-shaped.
+    const native = Array.isArray(j) ? j[0] : j
+    const body = native?.error?.status ? redactDeep(native) : toGeminiError(r.status, text)
+    if (r.status === 429) res.setHeader("retry-after", r.headers.get("retry-after") ?? "5")
+    return res.status(r.status).json(body)
+  }
+  if (!j || typeof j !== "object") return res.status(502).json(geminiError(502, "upstream returned an unreadable response"))
+  if (!stream) return res.json(j)
+  res.status(200)
+  res.setHeader("content-type", sse ? "text/event-stream" : "application/json; charset=utf-8")
+  res.setHeader("cache-control", "no-cache")
+  res.end(sse ? `data: ${JSON.stringify(j)}\r\n\r\n` : `[${JSON.stringify(j)}]`)
 }

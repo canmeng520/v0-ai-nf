@@ -135,6 +135,22 @@ export function stripGptImageMultipart(body: Buffer, contentType: string): Buffe
   return kept.length === parts.length && !changed ? body : Buffer.from(kept.join(delim), "latin1")
 }
 
+/**
+ * Native Gemini relay (`/v1/gemini/<native path>` on a site): forward to the
+ * platform's own Gemini endpoint verbatim. Non-streaming generateContent only
+ * answers once the whole image is made, so the first byte may take minutes:
+ * the background job runtime's UPSTREAM_FIRST_BYTE_MS applies when it is longer.
+ */
+export async function handleGeminiNativePassthrough(req: Request, res: Response, baseUrl: string, subpath: string, headers: Record<string, string>) {
+  const cfg: UpstreamConfig = { baseUrl, apiKey: "", gateway: false, origin: "openai", native: false }
+  // A Gemini client's `?key=` is ours, not the upstream's.
+  const search = new URLSearchParams(req.originalUrl.includes("?") ? req.originalUrl.slice(req.originalUrl.indexOf("?") + 1) : "")
+  search.delete("key")
+  const q = search.toString()
+  const firstByteMs = Math.max(Number(process.env.UPSTREAM_FIRST_BYTE_MS) || 0, Number(process.env.PASSTHROUGH_FIRST_BYTE_MS) || 120_000)
+  return proxyRaw(req, res, cfg, subpath, { ...headers }, "gemini", { search: q ? `?${q}` : "", firstByteMs, retries: 1 })
+}
+
 /** Forward the request verbatim and stream the response back raw. */
 async function proxyRaw(
   req: Request,
@@ -142,11 +158,12 @@ async function proxyRaw(
   cfg: UpstreamConfig,
   subpath: string,
   headers: Record<string, string>,
-  which: "openai" | "anthropic",
+  which: "openai" | "anthropic" | "gemini",
+  opts: { search?: string; firstByteMs?: number; retries?: number } = {},
 ) {
   const method = (req.method || "POST").toUpperCase()
   const qIndex = req.originalUrl.indexOf("?")
-  const search = qIndex >= 0 ? req.originalUrl.slice(qIndex) : ""
+  const search = opts.search ?? (qIndex >= 0 ? req.originalUrl.slice(qIndex) : "")
   const url = `${cfg.baseUrl}${subpath}${search}`
 
   // Image models are only served on /images/* — reject them anywhere else.
@@ -181,11 +198,11 @@ async function proxyRaw(
   // ~60s wall, so allow a generous first-byte timeout here; PASSTHROUGH_FIRST_BYTE_MS
   // overrides (default 120s). Keep retries low so a genuine hang fails fast.
   const fbEnv = Number(process.env.PASSTHROUGH_FIRST_BYTE_MS)
-  const firstByteMs = Number.isFinite(fbEnv) && fbEnv > 0 ? fbEnv : 120_000
+  const firstByteMs = opts.firstByteMs ?? (Number.isFinite(fbEnv) && fbEnv > 0 ? fbEnv : 120_000)
   // retries=3: a proxy ECONNRESET before the first byte is safe to retry and
   // recovers instantly; a genuine slow first byte doesn't retry (it succeeds
   // within firstByteMs), so this rarely adds latency.
-  const upstreamRes = await fetchUpstream(url, { method, headers, body: bodyStr }, 3, firstByteMs)
+  const upstreamRes = await fetchUpstream(url, { method, headers, body: bodyStr }, opts.retries ?? 3, firstByteMs)
 
   // Pass status + content-type through; stream the body raw (handles JSON & SSE).
   res.status(upstreamRes.status)
@@ -251,7 +268,7 @@ async function proxyRaw(
     // If a Responses SSE stream ended WITHOUT a terminal event (upstream/Netlify
     // cut it mid-stream), synthesize `response.failed` so the client sees a clean,
     // parseable end instead of a bare EOF ("stream closed before response.completed").
-    if (isSse && !sawTerminal && !res.writableEnded) {
+    if (isSse && !sawTerminal && which !== "gemini" && !res.writableEnded) {
       logger.warn({ subpath, ms: Date.now() - t0, abnormal }, "responses stream ended without terminal event — synthesizing response.failed")
       const evt = {
         type: "response.failed",

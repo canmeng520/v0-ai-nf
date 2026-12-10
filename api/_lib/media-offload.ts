@@ -159,6 +159,57 @@ export async function offloadBigParts(body: any): Promise<void> {
   }
 }
 
+/**
+ * Native Gemini request (contents[].parts): move the biggest user `inlineData`
+ * parts (images, PDFs, plain text) to `fileData` URLs until the JSON body is
+ * at or under MEDIA_OFFLOAD_ABOVE. Returns the body to send — a changed copy,
+ * or `body` itself when nothing had to move (or moving failed).
+ */
+export async function offloadNativeParts(body: any): Promise<any> {
+  if (!mediaOffloadEnabled() || !Array.isArray(body?.contents)) return body
+  const before = jsonLen(body)
+  if (before <= ABOVE) return body
+  const work = { ...body, contents: structuredClone(body.contents) }
+  try {
+    ensureServer()
+    const pieces: Piece[] = []
+    for (const c of work.contents) {
+      // Model turns keep their own media (it carries their thought signatures).
+      if (c?.role === "model" || !Array.isArray(c?.parts)) continue
+      c.parts.forEach((part: any, j: number) => {
+        const d = part?.inlineData ?? part?.inline_data
+        if (typeof d?.data !== "string" || d.data.length < MIN_PIECE) return
+        const mime = String(d.mimeType ?? d.mime_type ?? "")
+        const m = DATA_URL.exec(`data:${mime};base64,`)
+        if (!m) return
+        pieces.push({
+          size: d.data.length,
+          move: async () => {
+            const url = await host(Buffer.from(d.data, "base64"), extOf(m))
+            const { inlineData: _a, inline_data: _b, ...rest } = part
+            c.parts[j] = { ...rest, fileData: { mimeType: mime, fileUri: url } }
+            return d.data.length - url.length
+          },
+        })
+      })
+    }
+    if (!pieces.length) return body
+    pieces.sort((a, b) => b.size - a.size)
+    let size = before
+    let moved = 0
+    for (const p of pieces) {
+      if (size <= ABOVE) break
+      size -= await p.move()
+      moved++
+    }
+    logger.info({ moved, of: pieces.length, before, after: jsonLen(work) }, "media-offload: native parts moved to URLs")
+    return work
+  } catch (err) {
+    logger.error({ err }, "media-offload (native) failed — sending the request inline")
+    return body
+  }
+}
+
 async function offloadInto(body: any): Promise<boolean> {
   const before = jsonLen(body)
   if (before <= ABOVE) return false

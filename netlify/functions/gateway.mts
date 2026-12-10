@@ -18,6 +18,7 @@ import { UpstreamUnreachableError } from "../../api/_lib/upstream.js"
 import { runDiag } from "../../api/_lib/diag.js"
 import { logger } from "../../api/_lib/logger.js"
 import { submitImageJob, startImageJob, pollImageJob, readJobStream } from "../../api/_lib/image-jobs.js"
+import { handleGeminiRelay } from "../../api/_lib/gemini-native.js"
 
 export default async function handler(request: Request): Promise<Response> {
   const url = new URL(request.url)
@@ -139,6 +140,14 @@ export default async function handler(request: Request): Promise<Response> {
       return
     }
 
+    // Native Gemini (/v1/gemini/v1beta/…) → the platform's own Gemini endpoint,
+    // for what the OpenAI surface can't carry (imageConfig, built-in tools).
+    if (path.startsWith("/v1/gemini/")) {
+      if (!authed()) return
+      await handleGeminiRelay(r, xres, path.slice("/v1/gemini".length))
+      return
+    }
+
     if (path === "/v1/chat/completions" && method === "POST") {
       if (!authed()) return
       await handleChatCompletions(r, xres)
@@ -176,6 +185,7 @@ export const config = {
     "/v1/embeddings",
     "/v1/images/*",
     "/v1/jobs/*",
+    "/v1/gemini/*",
     "/v1/chat/completions",
     "/v1/messages",
     "/v1/messages/count_tokens",
