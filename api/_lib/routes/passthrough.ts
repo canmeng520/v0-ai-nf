@@ -120,22 +120,36 @@ export function stripGptImageMultipart(body: Buffer, contentType: string): Buffe
   if (!boundary) return body
   // latin1 maps bytes 1:1, so binary image parts survive the round trip.
   const s = body.toString("latin1")
-  const named = /\r\nContent-Disposition:[^\r\n]*\bname="model"[^\r\n]*\r\n(?:[^\r\n]+\r\n)*\r\n([^\r\n]*)/i.exec("\r\n" + s)?.[1]?.trim()
-  const mapped = named ? applyModelMap(named) : undefined
-  // Dropping response_format is a gpt-image rule; the rename applies to every
-  // model (an alias the upstream doesn't know would otherwise be forwarded as sent).
-  const gpt = isGptImage(named) || isGptImage(mapped)
-  const rename = Boolean(mapped) && mapped !== named
-  if (!gpt && !rename) return body
   const delim = `--${boundary[1] ?? boundary[2]}`
   const parts = s.split(delim)
+  // Headers are what name a part (in any order); its value starts after the blank line.
+  const valueAt = (p: string) => {
+    const at = p.indexOf("\r\n\r\n")
+    return at < 0 ? -1 : at + 4
+  }
+  const named = (p: string, name: string) => {
+    const at = valueAt(p)
+    return at >= 0 && new RegExp(`(?:^|\\r\\n)content-disposition:[^\\r\\n]*\\bname="${name}"`, "i").test(p.slice(0, at))
+  }
+  const valueOf = (p: string) => /^[^\r\n]*/.exec(p.slice(valueAt(p)))?.[0] ?? ""
+  const at = parts.findIndex((p) => named(p, "model"))
+  // The name is text (MODEL_MAP keys are Unicode), so this part is decoded and
+  // re-encoded as UTF-8; every other byte stays as uploaded.
+  const namedValue = at < 0 ? "" : Buffer.from(valueOf(parts[at]), "latin1").toString("utf8").trim()
+  const mapped = applyModelMap(namedValue)
+  // Dropping response_format is a gpt-image rule; the rename applies to every
+  // model (an alias the upstream doesn't know would otherwise be forwarded as sent).
+  const gpt = at >= 0 && (isGptImage(namedValue) || isGptImage(mapped))
+  const rename = at >= 0 && mapped !== namedValue
+  if (!gpt && !rename) return body
   let changed = false
   const kept = parts
-    .filter((p) => !(gpt && /^\r\nContent-Disposition:[^\r\n]*\bname="response_format"/i.test(p)))
-    .map((p) => {
-      if (!rename || !/^\r\nContent-Disposition:[^\r\n]*\bname="model"/i.test(p)) return p
+    .filter((p) => !(gpt && named(p, "response_format")))
+    .map((p, i) => {
+      if (i !== at || !rename) return p
       changed = true
-      return p.replace(/(\r\n\r\n)[^\r\n]*/, `$1${mapped}`)
+      const start = valueAt(p)
+      return p.slice(0, start) + Buffer.from(mapped, "utf8").toString("latin1") + p.slice(start + valueOf(p).length)
     })
   return kept.length === parts.length && !changed ? body : Buffer.from(kept.join(delim), "latin1")
 }
