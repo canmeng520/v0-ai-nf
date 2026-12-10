@@ -122,26 +122,62 @@ export function stripGptImageMultipart(body: Buffer, contentType: string): Buffe
   const s = body.toString("latin1")
   const delim = `--${boundary[1] ?? boundary[2]}`
   const sep = `\r\n${delim}`
-  // A delimiter is a whole line: the token, then CRLF (a part follows) or "--"
-  // (the end). A boundary-looking token inside a value or a preamble is data.
-  const lineEnd = (at: number) => s.startsWith("\r\n", at) || s.startsWith("--", at)
+  // A delimiter is a whole line: the token, optional transport padding, then CRLF
+  // (a part follows) or "--" (the close). A boundary-looking token inside a value,
+  // a preamble or a file part (e.g. `--boundary-extra` uploaded in the bytes) is
+  // data, never a boundary.
+  const afterDelim = (tokenEnd: number): { body: number } | { close: number } | null => {
+    let i = tokenEnd
+    while (s[i] === " " || s[i] === "\t") i++
+    if (s.startsWith("\r\n", i)) return { body: i + 2 }
+    if (s.startsWith("--", i)) return { close: i + 2 }
+    return null
+  }
   // The body may open with a preamble (even just CRLF), which stays as uploaded.
-  let openAt = -1
-  if (s.startsWith(delim, 0) && lineEnd(delim.length)) openAt = 0
+  let openAt = -1 // the opening delimiter's "--"
+  let firstBody = 0 // where the first part starts
+  let tailAt = -1 // the closing delimiter's leading CRLF; from it, the epilogue
+  const at0 = s.startsWith(delim, 0) ? afterDelim(delim.length) : null
+  if (at0) {
+    openAt = 0
+    if ("body" in at0) firstBody = at0.body
+    else tailAt = 0
+  }
   for (let i = 0; openAt < 0; ) {
     const j = s.indexOf(sep, i)
     if (j < 0) break
-    if (lineEnd(j + sep.length)) openAt = j + 2
-    else i = j + 2
+    const d = afterDelim(j + sep.length)
+    if (!d) {
+      i = j + 2
+      continue
+    }
+    openAt = j + 2
+    if ("body" in d) firstBody = d.body
+    else tailAt = j
   }
   if (openAt < 0) return body
-  const preamble = s.slice(0, openAt)
-  const tail = s.slice(openAt + delim.length).split(sep)
-  // The last element, when it starts with "--", is the closing delimiter and
-  // whatever follows it (epilogue) — never a field, so never mapped or removed.
-  const closed = tail[tail.length - 1].startsWith("--")
-  const parts = closed ? tail.slice(0, -1) : tail
-  const epilogue = closed ? tail[tail.length - 1] : ""
+  // Each part runs from its delimiter line to the next whole delimiter line. The
+  // first closing delimiter ends them: everything from it on is the epilogue, and
+  // is never a field — so never mapped or removed.
+  const head = s.slice(0, firstBody)
+  const parts: string[] = []
+  for (let start = firstBody, i = firstBody; tailAt < 0; ) {
+    const j = s.indexOf(sep, i)
+    if (j < 0) {
+      parts.push(s.slice(start))
+      break
+    }
+    const d = afterDelim(j + sep.length)
+    if (!d) {
+      i = j + 2
+      continue
+    }
+    parts.push(s.slice(start, j))
+    if ("body" in d) {
+      start = d.body
+      i = d.body
+    } else tailAt = j
+  }
   // Headers are what name a part (in any order); its value starts after the blank line.
   const valueAt = (p: string) => {
     const at = p.indexOf("\r\n\r\n")
@@ -177,7 +213,7 @@ export function stripGptImageMultipart(body: Buffer, contentType: string): Buffe
   })
   const kept = gpt ? renamed.filter((p) => !named(p, "response_format")) : renamed
   if (kept.length === parts.length && !changed) return body
-  return Buffer.from(preamble + delim + kept.join(sep) + (closed ? sep + epilogue : ""), "latin1")
+  return Buffer.from(head + kept.join(sep) + (tailAt < 0 ? "" : s.slice(tailAt)), "latin1")
 }
 
 /**
