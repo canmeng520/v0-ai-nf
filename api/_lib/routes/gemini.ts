@@ -362,10 +362,16 @@ async function streamNative(
       }
       return res
     }
-    return relayNative(res, fast.res, model, sse)
+    return relayNative(res, fast.res, model, sse, undefined, askedCandidates(body))
   }
 
   // Still waiting: open the stream now and keep it alive until the chunks come.
+  // A client that left while we waited gets no stream (the call can take
+  // minutes): its upstream answer is cancelled when it lands.
+  if (res.destroyed || res.writableEnded) {
+    call.then((o) => (o && !o.preread ? safeCancel(o.res.body) : undefined)).catch(() => {})
+    return res
+  }
   const out = openStream(res, sse)
   let opened: NativeOpened | null
   try {
@@ -386,7 +392,7 @@ async function streamNative(
       out.emit(nativeAnswer(await readNativeBody(opened.res)).body)
       return out.close()
     }
-    return await relayNative(res, opened.res, model, sse, out)
+    return await relayNative(res, opened.res, model, sse, out, askedCandidates(body))
   } catch (err) {
     logger.warn({ err, model }, "gemini native stream failed")
     out.emit(geminiError(502, redactErrorMessage(err)))
@@ -394,9 +400,21 @@ async function streamNative(
   }
 }
 
+/** Candidates the request asked for: a stream must end with that many finishReasons. */
+function askedCandidates(body: Record<string, any>): number {
+  const n = body?.generationConfig?.candidateCount ?? body?.generation_config?.candidate_count
+  return typeof n === "number" && Number.isInteger(n) && n > 0 ? n : 1
+}
+
 /** Relay a native stream's chunks into the client's stream (opened here, unless given). */
-async function relayNative(res: Response, r: globalThis.Response, model: string, sse: boolean, opened?: OpenedStream): Promise<Response> {
+async function relayNative(res: Response, r: globalThis.Response, model: string, sse: boolean, opened?: OpenedStream, asked = 1): Promise<Response> {
   const out = opened ?? openStream(res, sse)
+  // The client may have gone before the answer arrived: nothing to relay, and
+  // nothing to read either (the answer is cancelled, not drained).
+  if (res.destroyed || res.writableEnded) {
+    safeCancel(r.body)
+    return out.close()
+  }
   const ct = r.headers.get("content-type") ?? ""
   if (!r.body || !ct.includes("text/event-stream")) {
     // A relay that buffered the answer anyway: its chunks, one at a time (a
@@ -431,8 +449,9 @@ async function relayNative(res: Response, r: globalThis.Response, model: string,
   // Whether the upstream said the answer is whole: every requested candidate has
   // a finishReason, or the prompt was blocked. A relay cut at its time limit
   // closes without that, and an SDK would take the partial answer as the finished
-  // one unless told otherwise.
-  let need = 1
+  // one unless told otherwise. candidateCount is in the count from the start, so
+  // a candidate that never appears at all is caught too.
+  let need = asked
   let blocked = false
   const finished = new Set<number>()
   try {

@@ -18,7 +18,7 @@ import { UpstreamUnreachableError } from "../../api/_lib/upstream.js"
 import { runDiag } from "../../api/_lib/diag.js"
 import { logger } from "../../api/_lib/logger.js"
 import { submitImageJob, startImageJob, pollImageJob, readJobStream } from "../../api/_lib/image-jobs.js"
-import { handleGeminiRelay } from "../../api/_lib/gemini-native.js"
+import { handleGeminiRelay, hasGeminiNativeRoute } from "../../api/_lib/gemini-native.js"
 import { serveGeminiImages, isGeminiImagesCall } from "../../api/_lib/routes/gemini-images.js"
 
 export default async function handler(request: Request): Promise<Response> {
@@ -138,8 +138,10 @@ export default async function handler(request: Request): Promise<Response> {
     if (path.startsWith("/v1/images/")) {
       if (!authed()) return
       const sub = path.slice("/v1".length)
-      // Gemini image models answer through generateContent (see gemini-images.ts).
-      if (isGeminiImagesCall(r, sub)) await serveGeminiImages(r, xres, sub)
+      // Gemini image models answer through generateContent (see gemini-images.ts) —
+      // but only where there is a native route. A custom upstream that serves the
+      // Images API itself keeps the passthrough it had (GEMINI_NATIVE=off included).
+      if (hasGeminiNativeRoute() && isGeminiImagesCall(r, sub)) await serveGeminiImages(r, xres, sub)
       else await handleOpenAIPassthrough(r, xres, sub)
       return
     }

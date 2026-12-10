@@ -210,9 +210,14 @@ function readInput(req: Request, edit: boolean): ImagesInput {
         } else {
           images.push(imagePart(p.data.toString("utf8").trim())) // a URL or base64 sent as a text field
         }
-      } else if (name === "mask") {
-        f.mask = true
+      } else if (name === "mask" || name === "markup") {
+        f[name] = true
       } else {
+        // One model, read the same way imagesRequestModel read it (the route was
+        // chosen on that name): a second, different one is ambiguous.
+        if (name === "model" && f.model !== undefined && f.model !== p.data.toString("utf8")) {
+          throw new BadRequest("model is given more than once in the multipart body.")
+        }
         f[name] = p.data.toString("utf8")
       }
     }
@@ -221,7 +226,11 @@ function readInput(req: Request, edit: boolean): ImagesInput {
     const list = f.images ?? f.image
     for (const v of Array.isArray(list) ? list : list != null ? [list] : []) images.push(imagePart(v))
   }
-  if (f.mask) throw new BadRequest("mask is not supported for Gemini image models; describe the area to change in the prompt.")
+  // Both are edit overlays this route can't apply: an answer made without them
+  // would look like the edit was done.
+  for (const k of ["mask", "markup"] as const) {
+    if (f[k]) throw new BadRequest(`${k} is not supported for Gemini image models; describe the area to change in the prompt.`)
+  }
   const prompt = typeof f.prompt === "string" ? f.prompt : ""
   if (!prompt.trim()) throw new BadRequest("prompt is required.")
   if (edit && !images.length) throw new BadRequest("image is required for an edit.")

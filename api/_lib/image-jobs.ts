@@ -30,7 +30,7 @@ import { toExpressReq, WebResShim } from "./web-adapter.js"
 import { handleOpenAIPassthrough } from "./routes/passthrough.js"
 import { handleChatCompletions } from "./routes/chat-completions.js"
 import { handleMessages } from "./routes/messages.js"
-import { handleGeminiRelay } from "./gemini-native.js"
+import { handleGeminiRelay, hasGeminiNativeRoute } from "./gemini-native.js"
 import { handleGeminiImages, isGeminiImagesCall } from "./routes/gemini-images.js"
 import { logger } from "./logger.js"
 
@@ -42,8 +42,10 @@ function handlerFor(sub: string): (req: ExpressRequest, res: ExpressResponse) =>
   if (sub === "/chat/completions") return handleChatCompletions
   if (sub === "/messages") return handleMessages
   if (sub.startsWith("/gemini/")) return (req, res) => handleGeminiRelay(req, res, sub.slice("/gemini".length))
-  // images/*, responses. Gemini image models take the Images API through generateContent (jobs never stream).
-  return (req, res) => (isGeminiImagesCall(req, sub) ? handleGeminiImages(req, res, sub) : handleOpenAIPassthrough(req, res, sub))
+  // images/*, responses. Gemini image models take the Images API through generateContent when
+  // this deployment has a native route (jobs never stream); otherwise it stays a passthrough,
+  // as on the sync entry points.
+  return (req, res) => (hasGeminiNativeRoute() && isGeminiImagesCall(req, sub) ? handleGeminiImages(req, res, sub) : handleOpenAIPassthrough(req, res, sub))
 }
 
 const TEXT_OPS = /^\/(chat\/completions|messages|responses)$/
