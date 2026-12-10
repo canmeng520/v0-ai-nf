@@ -513,9 +513,19 @@ export async function fetchUpstreamModels(
   }
 
   // Gemini goes through the same gateway. Its native list endpoint is not
-  // reachable through the gateway, so supplement when no Gemini id came back.
+  // reachable through the gateway, so unless Gemini's own list answered, the
+  // curated set wins. Gemini ids relayed by another list (a site's /v1/models,
+  // as the VPS sees it) are only that site build's copy of this set and go stale
+  // between site deploys, so they are replaced rather than kept.
   let supplementedGemini = 0
-  if (isNetlifyGateway && !models.some((m) => isGeminiId(m.id))) {
+  const geminiLive = perSource.some(({ src, ids }) => src.name === "gemini" && ids.length > 0)
+  if (isNetlifyGateway && !geminiLive) {
+    for (let i = models.length - 1; i >= 0; i--) {
+      if (isGeminiId(models[i].id)) {
+        seen.delete(models[i].id)
+        models.splice(i, 1)
+      }
+    }
     for (const id of NETLIFY_DIRECT_GEMINI) {
       if (seen.has(id)) continue
       seen.add(id)
