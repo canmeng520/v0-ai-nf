@@ -121,7 +121,10 @@ export function stripGptImageMultipart(body: Buffer, contentType: string): Buffe
   // latin1 maps bytes 1:1, so binary image parts survive the round trip.
   const s = body.toString("latin1")
   const delim = `--${boundary[1] ?? boundary[2]}`
-  const parts = s.split(delim)
+  const sep = `\r\n${delim}`
+  // Delimiters are whole lines; a boundary-looking token inside a value is data.
+  if (!s.startsWith(delim)) return body
+  const parts = s.slice(delim.length).split(sep)
   // Headers are what name a part (in any order); its value starts after the blank line.
   const valueAt = (p: string) => {
     const at = p.indexOf("\r\n\r\n")
@@ -132,26 +135,26 @@ export function stripGptImageMultipart(body: Buffer, contentType: string): Buffe
     return at >= 0 && new RegExp(`(?:^|\\r\\n)content-disposition:[^\\r\\n]*\\bname="${name}"`, "i").test(p.slice(0, at))
   }
   const valueOf = (p: string) => /^[^\r\n]*/.exec(p.slice(valueAt(p)))?.[0] ?? ""
-  const at = parts.findIndex((p) => named(p, "model"))
-  // The name is text (MODEL_MAP keys are Unicode), so this part is decoded and
+  const modelParts = parts.filter((p) => named(p, "model"))
+  // The name is text (MODEL_MAP keys are Unicode), so model parts are decoded and
   // re-encoded as UTF-8; every other byte stays as uploaded.
-  const namedValue = at < 0 ? "" : Buffer.from(valueOf(parts[at]), "latin1").toString("utf8").trim()
+  const namedValue = modelParts.length ? Buffer.from(valueOf(modelParts[0]), "latin1").toString("utf8").trim() : ""
   const mapped = applyModelMap(namedValue)
   // Dropping response_format is a gpt-image rule; the rename applies to every
   // model (an alias the upstream doesn't know would otherwise be forwarded as sent).
-  const gpt = at >= 0 && (isGptImage(namedValue) || isGptImage(mapped))
-  const rename = at >= 0 && mapped !== namedValue
+  const gpt = modelParts.length > 0 && (isGptImage(namedValue) || isGptImage(mapped))
+  const rename = modelParts.length > 0 && mapped !== namedValue
   if (!gpt && !rename) return body
   let changed = false
-  const kept = parts
-    .filter((p) => !(gpt && named(p, "response_format")))
-    .map((p, i) => {
-      if (i !== at || !rename) return p
-      changed = true
-      const start = valueAt(p)
-      return p.slice(0, start) + Buffer.from(mapped, "utf8").toString("latin1") + p.slice(start + valueOf(p).length)
-    })
-  return kept.length === parts.length && !changed ? body : Buffer.from(kept.join(delim), "latin1")
+  // Rename every model part (a repeated one must not stay on the alias), then drop fields.
+  const renamed = parts.map((p) => {
+    if (!rename || !named(p, "model")) return p
+    changed = true
+    const start = valueAt(p)
+    return p.slice(0, start) + Buffer.from(mapped, "utf8").toString("latin1") + p.slice(start + valueOf(p).length)
+  })
+  const kept = gpt ? renamed.filter((p) => !named(p, "response_format")) : renamed
+  return kept.length === parts.length && !changed ? body : Buffer.from(delim + kept.join(sep), "latin1")
 }
 
 /**
