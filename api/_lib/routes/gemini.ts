@@ -400,10 +400,42 @@ async function streamNative(
   }
 }
 
-/** Candidates the request asked for: a stream must end with that many finishReasons. */
+/** Candidates the request asked for: a stream must end with that many finishReasons.
+ * Either spelling of either level counts — the body is forwarded as sent, so a
+ * client may mix them (generationConfig.candidate_count). */
 function askedCandidates(body: Record<string, any>): number {
-  const n = body?.generationConfig?.candidateCount ?? body?.generation_config?.candidate_count
+  const g = { ...(body?.generation_config ?? {}), ...(body?.generationConfig ?? {}) }
+  const n = g.candidateCount ?? g.candidate_count
   return typeof n === "number" && Number.isInteger(n) && n > 0 ? n : 1
+}
+
+/** Tracks whether a native answer said it was complete: every requested candidate
+ * has a finishReason, or the prompt (or an error event) ended it. A relay cut at
+ * its time limit closes without that, and an SDK would take the partial answer as
+ * the finished one unless told otherwise. candidateCount is in from the start, so
+ * a candidate that never appears at all is caught too. */
+function completer(asked: number) {
+  let need = asked
+  let blocked = false
+  const finished = new Set<number>()
+  return {
+    see(j: any) {
+      if (j?.error || j?.promptFeedback?.blockReason) blocked = true
+      if (Array.isArray(j?.candidates)) {
+        for (const cand of j.candidates) {
+          const i = typeof cand?.index === "number" ? cand.index : 0
+          if (i + 1 > need) need = i + 1
+          if (cand?.finishReason) finished.add(i)
+        }
+      }
+    },
+    get ok() {
+      return blocked || finished.size >= need
+    },
+    get why() {
+      return { finished: finished.size, need }
+    },
+  }
 }
 
 /** Relay a native stream's chunks into the client's stream (opened here, unless given). */
@@ -419,9 +451,19 @@ async function relayNative(res: Response, r: globalThis.Response, model: string,
   if (!r.body || !ct.includes("text/event-stream")) {
     // A relay that buffered the answer anyway: its chunks, one at a time (a
     // native stream wraps them in an array, which SSE must not relay as one).
+    // The completion check is the same — the content type doesn't decide
+    // whether a missing candidate is reported.
+    const done = completer(asked)
     try {
       const ans = nativeAnswer(await readNativeBody(r))
-      for (const j of chunksOf(ans.body)) out.emit(j)
+      for (const j of chunksOf(ans.body)) {
+        done.see(j)
+        out.emit(j)
+      }
+      if (!done.ok) {
+        logger.warn({ model, ...done.why }, "gemini native stream ended before completion")
+        out.emit(geminiError(504, "The upstream stream ended before the response was complete. Please retry."))
+      }
     } catch (err) {
       logger.warn({ err, model }, "gemini native stream failed")
       out.emit(geminiError(502, redactErrorMessage(err)))
@@ -446,14 +488,7 @@ async function relayNative(res: Response, r: globalThis.Response, model: string,
     },
     cancel: () => safeCancel(src),
   })
-  // Whether the upstream said the answer is whole: every requested candidate has
-  // a finishReason, or the prompt was blocked. A relay cut at its time limit
-  // closes without that, and an SDK would take the partial answer as the finished
-  // one unless told otherwise. candidateCount is in the count from the start, so
-  // a candidate that never appears at all is caught too.
-  let need = asked
-  let blocked = false
-  const finished = new Set<number>()
+  const done = completer(asked)
   try {
     for await (const ev of parseSseStream(relayed)) {
       if (!ev.data || ev.data === "[DONE]") continue
@@ -466,21 +501,14 @@ async function relayNative(res: Response, r: globalThis.Response, model: string,
       if (j?.error) {
         logger.warn({ model, msg: j.error.message }, "gemini native stream: upstream error event")
         out.emit(redactDeep(j))
-        blocked = true
+        done.see(j)
         break
       }
-      if (j?.promptFeedback?.blockReason) blocked = true
-      if (Array.isArray(j?.candidates)) {
-        for (const cand of j.candidates) {
-          const i = typeof cand?.index === "number" ? cand.index : 0
-          if (i + 1 > need) need = i + 1
-          if (cand?.finishReason) finished.add(i)
-        }
-      }
+      done.see(j)
       out.emit(j)
     }
-    if (!blocked && finished.size < need) {
-      logger.warn({ model, finished: finished.size, need }, "gemini native stream ended before completion")
+    if (!done.ok) {
+      logger.warn({ model, ...done.why }, "gemini native stream ended before completion")
       out.emit(geminiError(504, "The upstream stream ended before the response was complete. Please retry."))
     }
   } catch (err) {

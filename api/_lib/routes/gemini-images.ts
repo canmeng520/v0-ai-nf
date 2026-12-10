@@ -214,11 +214,13 @@ function readInput(req: Request, edit: boolean): ImagesInput {
         f[name] = true
       } else {
         // One model, read the same way imagesRequestModel read it (the route was
-        // chosen on that name): a second, different one is ambiguous.
-        if (name === "model" && f.model !== undefined && f.model !== p.data.toString("utf8")) {
+        // chosen on that name): a second, different one is ambiguous. Names are
+        // compared trimmed, as both readers trim.
+        const value = p.data.toString("utf8")
+        if (name === "model" && f.model !== undefined && String(f.model).trim() !== value.trim()) {
           throw new BadRequest("model is given more than once in the multipart body.")
         }
-        f[name] = p.data.toString("utf8")
+        f[name] = value
       }
     }
   } else {

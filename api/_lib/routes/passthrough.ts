@@ -111,24 +111,29 @@ export function normalizeImageEditJson(b: Record<string, unknown>): void {
 }
 
 /**
- * gpt-image multipart body (edits/variations): drop the `response_format` part
- * and apply the model renaming (applyModelMap) to the `model` part.
+ * Multipart image body (edits/variations): apply the model renaming
+ * (applyModelMap) to the `model` part, as the JSON path does; for a gpt-image
+ * model also drop the `response_format` part.
  */
 export function stripGptImageMultipart(body: Buffer, contentType: string): Buffer {
   const boundary = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType)
   if (!boundary) return body
   // latin1 maps bytes 1:1, so binary image parts survive the round trip.
   const s = body.toString("latin1")
-  const model = /\r\nContent-Disposition:[^\r\n]*\bname="model"[^\r\n]*\r\n(?:[^\r\n]+\r\n)*\r\n([^\r\n]*)/i.exec("\r\n" + s)?.[1]
-  if (!isGptImage(model?.trim())) return body
+  const named = /\r\nContent-Disposition:[^\r\n]*\bname="model"[^\r\n]*\r\n(?:[^\r\n]+\r\n)*\r\n([^\r\n]*)/i.exec("\r\n" + s)?.[1]?.trim()
+  const mapped = named ? applyModelMap(named) : undefined
+  // Dropping response_format is a gpt-image rule; the rename applies to every
+  // model (an alias the upstream doesn't know would otherwise be forwarded as sent).
+  const gpt = isGptImage(named) || isGptImage(mapped)
+  const rename = Boolean(mapped) && mapped !== named
+  if (!gpt && !rename) return body
   const delim = `--${boundary[1] ?? boundary[2]}`
   const parts = s.split(delim)
-  const mapped = applyModelMap(model!.trim())
   let changed = false
   const kept = parts
-    .filter((p) => !/^\r\nContent-Disposition:[^\r\n]*\bname="response_format"/i.test(p))
+    .filter((p) => !(gpt && /^\r\nContent-Disposition:[^\r\n]*\bname="response_format"/i.test(p)))
     .map((p) => {
-      if (mapped === model!.trim() || !/^\r\nContent-Disposition:[^\r\n]*\bname="model"/i.test(p)) return p
+      if (!rename || !/^\r\nContent-Disposition:[^\r\n]*\bname="model"/i.test(p)) return p
       changed = true
       return p.replace(/(\r\n\r\n)[^\r\n]*/, `$1${mapped}`)
     })
