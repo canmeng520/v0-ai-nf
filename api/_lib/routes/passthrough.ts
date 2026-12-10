@@ -148,8 +148,9 @@ export async function handleGeminiNativePassthrough(req: Request, res: Response,
   search.delete("key")
   const q = search.toString()
   const firstByteMs = Math.max(Number(process.env.UPSTREAM_FIRST_BYTE_MS) || 0, Number(process.env.PASSTHROUGH_FIRST_BYTE_MS) || 120_000)
-  // No replay: generateContent is billable and the upstream may already have made the image.
-  return proxyRaw(req, res, cfg, subpath, { ...headers }, "gemini", { search: q ? `?${q}` : "", firstByteMs, retries: 0 })
+  // No replay: generateContent is billable and the upstream may already have made
+  // the image — not even the 403 branch may send it again (`noReplay`).
+  return proxyRaw(req, res, cfg, subpath, { ...headers }, "gemini", { search: q ? `?${q}` : "", firstByteMs, retries: 0, noReplay: true })
 }
 
 /** Forward the request verbatim and stream the response back raw. */
@@ -160,7 +161,7 @@ async function proxyRaw(
   subpath: string,
   headers: Record<string, string>,
   which: "openai" | "anthropic" | "gemini",
-  opts: { search?: string; firstByteMs?: number; retries?: number } = {},
+  opts: { search?: string; firstByteMs?: number; retries?: number; noReplay?: boolean } = {},
 ) {
   const method = (req.method || "POST").toUpperCase()
   const qIndex = req.originalUrl.indexOf("?")
@@ -203,7 +204,7 @@ async function proxyRaw(
   // retries=3: a proxy ECONNRESET before the first byte is safe to retry and
   // recovers instantly; a genuine slow first byte doesn't retry (it succeeds
   // within firstByteMs), so this rarely adds latency.
-  const upstreamRes = await fetchUpstream(url, { method, headers, body: bodyStr }, opts.retries ?? 3, firstByteMs)
+  const upstreamRes = await fetchUpstream(url, { method, headers, body: bodyStr }, opts.retries ?? 3, firstByteMs, { noReplay: opts.noReplay })
 
   // Pass status + content-type through; stream the body raw (handles JSON & SSE).
   res.status(upstreamRes.status)

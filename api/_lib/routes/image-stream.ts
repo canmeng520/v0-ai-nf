@@ -61,11 +61,13 @@ export async function handleImageStream(req: Request, res: Response, subpath: st
       shim.status(err instanceof UpstreamUnreachableError ? 502 : 500).json({ error: { message: redactErrorMessage(err), type: "upstream_error" } })
     } else if (!shim.writableEnded) shim.end()
   })
-  const result = shim.getResponse().then(async (r) => ({ status: r.status, text: await r.text() }))
+  const result = shim.getResponse().then(async (r) => ({ status: r.status, text: await r.text(), retryAfter: r.headers.get("retry-after") ?? undefined }))
 
   const early = await Promise.race([result, sleep(EARLY_MS)])
   if (early && early.status >= 400) {
     res.status(early.status).setHeader("content-type", "application/json")
+    // The backoff interval a non-streaming client would get (a 429 from the pool).
+    if (early.retryAfter) res.setHeader("retry-after", early.retryAfter)
     return res.end(early.text)
   }
 

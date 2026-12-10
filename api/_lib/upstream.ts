@@ -351,6 +351,7 @@ export async function fetchUpstream(
   init: RequestInit,
   retries = 4,
   firstByteMs = RESPONSE_TIMEOUT_MS,
+  opts: { noReplay?: boolean } = {},
 ): Promise<Response> {
   const host = hostOf(url)
   let lastErr: unknown
@@ -369,8 +370,10 @@ export async function fetchUpstream(
         await delay(backoffMs(res, attempt))
         continue
       }
-      // Bounded retry for a protection-window 403 (see retry403Max()).
-      if (res.status === 403 && shouldRetry403(res.status, ++forbiddenHits)) {
+      // Bounded retry for a protection-window 403 (see retry403Max()). Not for a
+      // no-replay call: a billable POST may already have been accepted upstream,
+      // and the 403 branch would otherwise send it two more times.
+      if (res.status === 403 && !opts.noReplay && shouldRetry403(res.status, ++forbiddenHits)) {
         logger.warn({ host, status: 403, hit: forbiddenHits, ms: Date.now() - t0 }, "upstream 403 — retrying")
         void res.body?.cancel().catch(() => {})
         await delay(backoffMs(res, forbiddenHits - 1))

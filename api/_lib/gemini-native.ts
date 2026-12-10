@@ -190,6 +190,7 @@ export async function openGeminiNative(path: string, body: Json): Promise<Opened
     // No replay: a generateContent POST may have generated (and billed) already.
     0,
     firstByteMs,
+    { noReplay: true },
   )
   if (res.status !== 404 || !t.relay) {
     noRelayHits = 0

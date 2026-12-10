@@ -179,6 +179,16 @@ interface ImagesInput {
   format?: string
 }
 
+/** MIME of an image buffer by its signature, for a part sent as application/octet-stream. */
+function sniffMime(b: Buffer): string {
+  const head = (n: number) => b.toString("latin1", 0, n)
+  if (b.length > 3 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png"
+  if (b.length > 2 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg"
+  if (b.length > 11 && head(4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP") return "image/webp"
+  if (b.length > 3 && head(4) === "GIF8") return "image/gif"
+  return "image/png"
+}
+
 function readInput(req: Request, edit: boolean): ImagesInput {
   let f: Json
   const images: Json[] = []
@@ -193,7 +203,10 @@ function readInput(req: Request, edit: boolean): ImagesInput {
       if (/^images?(\[\d*\])?$/.test(name)) {
         const mime = /^content-type:\s*([^\r\n;]+)/im.exec(p.head)?.[1]?.trim().toLowerCase() || ""
         if (/filename=/i.test(p.head) || mime.startsWith("image/") || mime === "application/octet-stream") {
-          images.push({ inlineData: { mimeType: mime.startsWith("image/") ? mime : "image/png", data: p.data.toString("base64") } })
+          // A generic binary part still carries a real image: label it by its bytes,
+          // not as PNG, which a provider that checks the type would refuse.
+          const type = mime.startsWith("image/") ? mime : sniffMime(p.data)
+          images.push({ inlineData: { mimeType: type, data: p.data.toString("base64") } })
         } else {
           images.push(imagePart(p.data.toString("utf8").trim())) // a URL or base64 sent as a text field
         }
@@ -212,8 +225,11 @@ function readInput(req: Request, edit: boolean): ImagesInput {
   const prompt = typeof f.prompt === "string" ? f.prompt : ""
   if (!prompt.trim()) throw new BadRequest("prompt is required.")
   if (edit && !images.length) throw new BadRequest("image is required for an edit.")
-  const model = nativeModelId(String(f.model))
-  return { requested: String(f.model), model, prompt, n: imageCount(f.n), images, imageConfig: imageConfigFrom(f, model), format: checkFormat(f.output_format ?? f.outputFormat) }
+  // Trimmed, as imagesRequestModel reads it: the name that chose this route is the
+  // name that runs (and MODEL_MAP looks up).
+  const requested = String(f.model ?? "").trim()
+  const model = nativeModelId(requested)
+  return { requested, model, prompt, n: imageCount(f.n), images, imageConfig: imageConfigFrom(f, model), format: checkFormat(f.output_format ?? f.outputFormat) }
 }
 
 /** `n`: 1 when absent; otherwise an integer 1..MAX_N (a number, or a numeric multipart string). */

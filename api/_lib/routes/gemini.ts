@@ -332,14 +332,28 @@ async function streamNative(
 ): Promise<Response | null> {
   let hold: ReturnType<typeof setTimeout> | undefined
   const PENDING = Symbol("pending")
-  const race = await Promise.race([call, new Promise<typeof PENDING>((r) => (hold = setTimeout(() => r(PENDING), STREAM_HOLD_MS)))]).finally(() => clearTimeout(hold))
+  let race: NativeOpened | null | typeof PENDING
+  try {
+    race = await Promise.race([call, new Promise<typeof PENDING>((r) => (hold = setTimeout(() => r(PENDING), STREAM_HOLD_MS)))]).finally(() => clearTimeout(hold))
+  } catch (err) {
+    // A connection failure before the hold: no headers yet, so answer in Gemini
+    // shape rather than letting Express send its generic (OpenAI-shaped) error.
+    logger.warn({ err, model }, "gemini native stream failed")
+    if (res.headersSent) throw err
+    return res.status(502).json(geminiError(502, redactErrorMessage(err)))
+  }
 
   // Headers in time: an error keeps its status, a stream relays as is.
   if (race !== PENDING) {
     const fast = race as NativeOpened | null
     if (!fast || fast.noRelay) return null
     if (fast.res.status >= 400) {
-      sendNative(res, nativeAnswer(await readNativeBody(fast.res)))
+      try {
+        sendNative(res, nativeAnswer(await readNativeBody(fast.res)))
+      } catch (err) {
+        logger.warn({ err, model }, "gemini native stream failed")
+        if (!res.headersSent) sendNative(res, { status: 502, body: geminiError(502, redactErrorMessage(err)) })
+      }
       return res
     }
     return relayNative(res, fast.res, model, sse)
@@ -355,16 +369,23 @@ async function streamNative(
     out.emit(geminiError(502, redactErrorMessage(err)))
     return out.close()
   }
-  if (!opened || opened.noRelay) {
-    out.emit(await chatAsOneChunk(req, body, model))
+  // Every later failure closes the stream here: an interval left running after
+  // the read throws would hold the response object forever.
+  try {
+    if (!opened || opened.noRelay) {
+      out.emit(await chatAsOneChunk(req, body, model))
+      return out.close()
+    }
+    if (opened.res.status >= 400) {
+      out.emit(nativeAnswer(await readNativeBody(opened.res)).body)
+      return out.close()
+    }
+    return await relayNative(res, opened.res, model, sse, out)
+  } catch (err) {
+    logger.warn({ err, model }, "gemini native stream failed")
+    out.emit(geminiError(502, redactErrorMessage(err)))
     return out.close()
   }
-  if (opened.res.status >= 400) {
-    out.emit(nativeAnswer(await readNativeBody(opened.res)).body)
-    return out.close()
-  }
-  await relayNative(res, opened.res, model, sse, out)
-  return res
 }
 
 /** Relay a native stream's chunks into the client's stream (opened here, unless given). */
@@ -373,11 +394,38 @@ async function relayNative(res: Response, r: globalThis.Response, model: string,
   const ct = r.headers.get("content-type") ?? ""
   if (!r.body || !ct.includes("text/event-stream")) {
     // A relay that buffered the answer anyway: one chunk.
-    out.emit(nativeAnswer(await readNativeBody(r)).body)
+    try {
+      out.emit(nativeAnswer(await readNativeBody(r)).body)
+    } catch (err) {
+      logger.warn({ err, model }, "gemini native stream failed")
+      out.emit(geminiError(502, redactErrorMessage(err)))
+    }
     return out.close()
   }
+  // A client that goes away mid-answer cancels the upstream too: the existing
+  // chat stream does the same, and otherwise a long generation is read to the end
+  // for nobody.
+  const src = r.body.getReader()
+  const onClose = () => safeCancel(src)
+  res.on("close", onClose)
+  const relayed = new ReadableStream<Uint8Array>({
+    pull: async (c) => {
+      try {
+        const { value, done } = await src.read()
+        if (done) c.close()
+        else c.enqueue(value)
+      } catch (err) {
+        c.error(err)
+      }
+    },
+    cancel: () => safeCancel(src),
+  })
+  // Whether the upstream said the answer is whole: a finishReason (or a blocked
+  // prompt). A relay cut at its time limit closes without one, and an SDK would
+  // take the partial answer as the finished one unless told otherwise.
+  let done = false
   try {
-    for await (const ev of parseSseStream(r.body)) {
+    for await (const ev of parseSseStream(relayed)) {
       if (!ev.data || ev.data === "[DONE]") continue
       let j: any
       try {
@@ -388,15 +436,28 @@ async function relayNative(res: Response, r: globalThis.Response, model: string,
       if (j?.error) {
         logger.warn({ model, msg: j.error.message }, "gemini native stream: upstream error event")
         out.emit(redactDeep(j))
+        done = true
         break
       }
+      const cand = j?.candidates?.[0]
+      if (cand?.finishReason || j?.promptFeedback?.blockReason) done = true
       out.emit(j)
     }
+    if (!done) {
+      logger.warn({ model }, "gemini native stream ended before completion")
+      out.emit(geminiError(504, "The upstream stream ended before the response was complete. Please retry."))
+    }
   } catch (err) {
-    logger.warn({ err, model }, "gemini native stream failed")
-    out.emit(geminiError(502, redactErrorMessage(err)))
+    // A client going away is not ours to report (the cancel surfaces here as an error).
+    if (!res.destroyed && !res.writableEnded) {
+      logger.warn({ err, model }, "gemini native stream failed")
+      out.emit(geminiError(502, redactErrorMessage(err)))
+    }
+  } finally {
+    res.off("close", onClose)
+    out.close()
   }
-  return out.close()
+  return res
 }
 
 interface OpenedStream {
