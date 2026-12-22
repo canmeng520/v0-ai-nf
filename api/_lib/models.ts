@@ -35,6 +35,7 @@ export const FALLBACK_MODELS: ModelInfo[] = [
   { id: "claude-fable-5", provider: "anthropic", context_window: 1_000_000 },
   { id: "claude-opus-5-6", provider: "anthropic", context_window: 1_000_000 },
   { id: "claude-opus-5-5", provider: "anthropic", context_window: 1_000_000 },
+  { id: "claude-sonnet-5-6", provider: "anthropic", context_window: 1_000_000 },
   { id: "claude-sonnet-5-5", provider: "anthropic", context_window: 1_000_000 },
   { id: "claude-opus-5", provider: "anthropic", context_window: 1_000_000 },
   { id: "claude-sonnet-5", provider: "anthropic", context_window: 1_000_000 },
@@ -71,6 +72,7 @@ const NETLIFY_DIRECT_ANTHROPIC = [
   "claude-sonnet-4-6",
   "claude-sonnet-5",
   "claude-sonnet-5-5",
+  "claude-sonnet-5-6",
 ]
 
 /**
