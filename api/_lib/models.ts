@@ -117,6 +117,7 @@ const NETLIFY_DIRECT_GEMINI = [
   "gemini-4-carbon",
   "gemini-4-hydrogen",
   "gemini-4-neon",
+  "gemini-helium",
   "gemini-3.8-flash",
   "gemini-3.7-flash",
   "gemini-3.5-flash",
@@ -125,8 +126,6 @@ const NETLIFY_DIRECT_GEMINI = [
   "gemini-3.1-pro-preview-customtools",
   "gemini-3.1-flash-lite",
   "gemini-3-flash-preview",
-  "gemini-flash-latest",
-  "gemini-flash-lite-latest",
   // Image-capable
   "gemini-nano-banana-3",
   "gemini-nano-banana-2.1",
